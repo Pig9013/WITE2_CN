@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 一句话 |
 |:--|:--|:--|
+| v1.10.8 | 2026-11-22 | **部队详情 / 补给详情表头与缩写全面复查**：玩家报的 `FrRec`「自由日计数」→**实收货运**、`FrLost`「损失俘虏」→**损失货运**（手册 37.12.2：*freight received, in one ton increments* / *freight lost in transit*），`RGE`/`vMAN`/`vARM` 补**射程 / 软攻 / 硬攻**——三条从未进词典，因为 `integration/build_ui_missing.py:38-52` 只收「含空格 / 标点或首字母大写且含小写」的串，全大写与小写首字母缩写是收词盲区。同窗历史误译一并订正：`Front Armor`=装甲方面军→正面装甲、`Top Armor`=顶级装甲→顶部装甲、`First/Last Year·Month`=第一年/去年/上月→起始年·月/终止年·月、`Size:`=(大小→规模:、`Load Cost`=载入费用→装载成本、`Elements`=单位元素→分队、`Organic Support`=内置支援→建制支援、`Ammo/Need` 等五条「弹药需求」→「弹药/需求」、`4 - V.High Priority` 与 3 号撞名→极高优先级。共 **97 条词典键 + 1 条地址特化**（`0x5C18A0` 只把补给站表的 `Range` 改「距离」，武器射程不动）；词典 74,513 条（文本 74,501 + 12 条地址键）、24 道守卫全过、四语言包缺字 0；另收录两份工程评估（代码风险清单、显示层可行性） |
 | v1.10.7 | 2026-11-20 | **「可用航空作战群」在小剧本空列表修好**：引擎在载入剧本时把航空队/航空军名当**名字对象**缓存，面板按指针身份筛选，凡查表交回的不是调用方源指针（英文钉死交回词典池副本、有中文译名的交回中文——`LW Kdo East`、`1st Air Army`、`PVO`、`Hungarian`、`Leningrad`…）的 HQ 行全被筛掉。1941 Campaign 主要显示 `Luftflotte 1/2/4`，被 v1.10.1 的三前缀守卫盖住，所以一直正常；AG A（DLC，无 `Dat/CSV`，605 条钉死表覆盖不到）、Intro1、Red God of War 就全空。现加「载入期名字窗口」（`w_weather.dat` → `5 LockIn gGameOption IN`，名字一律交回源指针）与「恒等条目回源指针」两条规则；顺手修好 trace 写 UTF-8 吞掉末字符的日志 bug（`Kharko`/`Kie`/`Wester` 一类截字）。词典与数据未动，仍 74,501 条；全剧本覆盖审计：23 个剧本逐一核对指挥部名归属（12 个有 CSV 的无一例外，11 个 DLC 走同一载入窗口），`audit_air_hq.py --check` 已接入 finalize |
 | v1.10.6 | 2026-11-19 | **「兵器生产」改「武器生产」+ 大小写变体一刀切复查 + 语境术语守卫**：生产表行名按玩家口径统一为「武器生产」（13 个剧本的 `Ground.csv` 装备类别 ID 1489 / Type 107 与 `Armaments Production`、EXE `Armamanents production` 同步）；复查又抓出同一批「按大小写复用旧译」留下的错位——`AP HITS`=行政点伤害、`HE HITS`=穿甲弹命中（两行串位）、`AIR SUPER`=空优报警、`AMPHIB SUPPORT NORTH/SOUTH`=北支援/南支援、`STRATEGIC AIR DAY/NIGHT`=战略空袭日/夜、`GROUND ATTACK NORTH/SOUTH`=地面攻击北方/南方，以及 v1.10.4 只改到混合大小写键、`CAPACITY`/`BUILT`/`built` 仍是旧译的问题，全部对齐；`VVS KBF`/`VVS ChF` 两条机翻（苏空军高射炮部队）改为波罗的海舰队空军/黑海舰队空军（显示层仍按 AOG 恒等钉死保留英文）。新增 `glossary/context_terms.json` + `integration/check_context_terms.py` 守卫（48 条术语、13 行剧本 CSV、7 个禁用旧值），已接入 `finalize.py`；词典仍 74,501 条 |
 | v1.10.5 | 2026-11-19 | **生产表 Port 等 12 处界面英文补上 + Major=少校 误译订正**：`Port`、`Rail`、`Victory`、`Frozen`、`Resource`、`Depot:`、`Snow:`、`(AA:` 等被「永不翻译」名单挡住的显示串改走 `@@RVA` 地址特化层（12 条，按 EXE 偏移定点放行，不动同名的图块/数据键）；顺带订正 `AXIS MAJOR`=轴心国少校、`ALLIED MINOR`=盟军次要单位、`Soviet Major Victory`=苏联少校胜利、`Major River:`=少校河流: 等 17 键。词典文本仍 74,489 条，另加 12 条地址键（合计 74,501） |
@@ -70,6 +71,59 @@
 > **排查记录**：2026-11-14 ~ 11-16 修陆军师徽，四轮命名假设（1,352 / 7,272 / 9,760 个中文名贴图副本）全部证伪；中途一次 IAT 钩 D3DX 导致闪退、256 个调用点全挂造成启动超时，均已回滚。最终由 **v1.9.12** 的「单点名字还原」修好。经过、失败原因与黑名单见 [docs/师徽排查记录与结论_2026-11-16.md](docs/师徽排查记录与结论_2026-11-16.md)。
 
 ---
+
+## v1.10.8 — 2026-11-22
+
+玩家反馈两处：部队详情 → 补给详情里 `FrRec`「自由日计数」、`FrLost`「损失俘虏」两个列头看不懂；师详情 → 武器装备里 `RGE`、`vMAN`、`vARM` 三条全是英文；并要求「部队详情尤其是补给详情这类 UI 信息、表头、缩写必须有针对性地全面复查」。本版按 EXE 原始字面量（`.rdata` UTF-16 全表 18,897 条）与手册 37.6 / 37.12 的定义逐条对证，共 **97 条词典键 + 1 条地址特化**；完整对照表见 [docs/部队详情表头复查_v1.10.8.md](docs/部队详情表头复查_v1.10.8.md)。
+
+### 一、玩家点名的五条
+
+| 位置 | 原串 | 旧译 | 新译 |
+|:--|:--|:--|:--|
+| 补给详情 | `FrRec` | 自由日计数 | **实收货运** |
+| 补给详情 | `FrLost` | 损失俘虏 | **损失货运** |
+| 武器装备 | `RGE` | （无条目，显示英文） | **射程** |
+| 武器装备 | `vMAN` | （无条目，显示英文） | **软攻** |
+| 武器装备 | `vARM` | （无条目，显示英文） | **硬攻** |
+
+手册 37.12.2 原文：`FrRec` = *freight received, in one ton increments*（按整吨计的实收货运）、`FrLost` = *freight lost in transit*（运输途中损失的货运）。37.6：`RGE` = *max range at which it can be used*、`vMAN` / `vARM` = *combat effectiveness against manpower / armour*。旧译的「自由」「俘虏」与原文无关。
+
+### 二、RGE / vMAN / vARM 为什么一直是英文
+
+不是漏翻，是**从未进入候选**：`integration/build_ui_missing.py:38-52` 的收词条件只收「3–80 字符，且含空格 / 冒号 / 问号 / 撇号，或首字母大写且含小写」的串。`RGE` 全大写无空格、`vMAN` / `vARM` 首字母小写，三条全被过滤。`ACC` / `AMMO` / `MP` 能显示中文，只是因为别处（`ui_extra` 等）碰巧收过。本轮把三块窗口的全部缩写对了一遍（ACC、AMMO、AMM、ROF、MP、RGE、vMAN、vARM、EXP、RDY、DAM、FAT、TOE、HHQ、OHQ），除上述三条外其余已有译文且正确。
+
+### 三、补给详情窗（17 条）
+
+`UNIT SUPPLY DETAIL`→部队补给详情、`In Unit`=编队内→**部队现有**、`Attrition`=消耗→**损耗**、`Required`=所需→**需求**、`Used`=使用中→**已用**、`Received`=收到→**实收**、`VehRec`=车辆接收数→**实收车辆**、`vehicles from pool`=车辆池中选取车辆→**车辆池拨给**、`no freight`=无货物运输→**无货运**、`no manpower`=无人手可用→**无人力**、`replacements`=补充单位→**补充兵员**、`supplies consumed`=消耗的补给→**已消耗补给**、`tons`=吨数→**吨**（原来会显示「123 吨数」）、`lbs`（缺条）→**磅**、`admin failures`=行政失败→**行政检定失败**。
+
+`Range` 在本窗是**到补给站的六角格距离**（手册 37.12.2），但它同时是全局键（另 9 处是武器射程），所以只在 `0x5C06A0` 这一个字面量上走地址特化层（`glossary/addr_overrides.json` 新增 `0x5C18A0` → 距离，共 28 条）；其余 `Range` 仍是「射程」。
+
+### 四、装备 / 装备详情窗（33 条）
+
+同一批历史误译，成组修：`Front Armor`=装甲方面军→**正面装甲**、`Top Armor`=顶级装甲→**顶部装甲**、`Side Armor:   %d`=侧装甲→**侧面装甲**、`First/Last Year·Month`=第一年 / 去年 / 上月→**起始年·月 / 终止年·月**（含 `:  %d` 双空格变体）、`Size:`=(大小→**规模:**、`Load Cost`=载入费用→**装载成本**、`Build Cost: %d`=建造花费→**建造成本**、`Ammo Use:`=弹药使用→**弹药消耗:**、`Men`=人员→**人数**。冒号与空格数一律按原串保留（`First Year:  %d` 仍是两个空格），否则标签列会错位。
+
+### 五、部队详情主窗（44 条）
+
+`Elements`=单位元素→**分队**、`Organic Support`=内置支援→**建制支援**、`Construction Value`=建造价值→**构筑值**、`Ammo/Need` 等五条「弹药需求」→**弹药/需求**（手册原文是「现有量 对照 需求」，旧译会让人以为右边是需求数）、`In Supply`=有补给→**补给正常**、`Beach/Air Supply`=海滩/空中补给→**滩头/空运补给**、`Go to HHQ`=前往总部司令部→**前往上级司令部**、`DEMOTORIZE UNIT`=单位→**取消摩托化**、`CONVERT UNIT (/3)`=转换部队（/3）→**拆分部队 (/3)**、`Set formation counter color.`=设置队形计数器颜色。→**设置编队算子颜色。**、`4 - V.High Priority`=4 - 高优先级（与 `3 - High Priority` 撞名）→**4 - 极高优先级**；指挥官技能 tooltip（169 字符）此前整条缺译，补齐并保留 `~` 换行标记。
+
+### 六、连带订正
+
+`SU LOST (%d)`=支援单位损失→**苏军损失**（与同块 `AX LOST (%d)`=轴心损失配对，SU = Soviet）、`AXIS POINTS`=轴心国点数→**轴心得分**（与 `SOVIET POINTS`=苏联得分 对齐）。
+
+### 七、验证与发布
+
+- `integration/build_master_overrides.py`：覆盖层 6,221 条，与 `master_drops.json` 无冲突（97 条无一被丢弃）。
+- `mod/build_maps.py`：词典 **74,513** 条（文本 74,501 + 12 条地址特化键；本批 +12 条真新增键）；地址源回读 28 / 10 条全部相符。
+- `mod/complete_font.py`：字形覆盖 2,448 字；`integration/build_variants.py`：四语言包各 74,513 条、键集合与简体逐条一致。
+- `mod/finalize.py`：24 道守卫全 OK，四语言包 `strings: 69481 exact: 69481 missing: 0 glyphs: missing 0`，`Integrity metadata: 125 files`。
+- `mod/publish.py`：目标版本 1.10.8、条目 74,513，安装目录 sha256 校验通过。
+- 回读审计（读安装目录 `payload/translations.json`）：97 条逐条命中，mismatch 0；`@@RVA:5C18A0` → 距离 已落地。`WitE2CN_Text.dll` 与游戏数据本轮未动。
+
+### 八、本版不含 / 已知限制
+
+- 补给站表三列（实收货运 / 损失货运 / 实收车辆）是 4 个汉字，原英文 5–7 个半角字符；列宽按英文排，若挤压可退为实收 / 损失 / 车辆。需玩家实机确认，工程侧未启动游戏。
+- **显示层**仍未解决：地图与详情页的航空指挥部名、百科正文、事件正文、单位悬浮。路线与判定写进 [docs/显示层汉化可行性_v1.10.8.md](docs/显示层汉化可行性_v1.10.8.md)（结论：先做只读显示链诊断，不宜直接改词典或放宽名称守卫）。
+- **工程风险**清单见 [docs/工程复核_v1.10.8.md](docs/工程复核_v1.10.8.md)：MapText 基线污染、runtime 只增不删、`master_overrides.json` 解析失败被静默忽略、守卫在缺 `settings.local.json` 时静默跳过、hook 调用点上限 16、活动词典非原子替换、启动器不在 checksums 内。**本轮只记录、未改代码。**
 
 ## v1.10.7 — 2026-11-20
 
