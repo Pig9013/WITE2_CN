@@ -162,6 +162,11 @@
    "空军基地已超过其容量的 300%。",
    "Air base is more than 300% of it's capacity.",
    "空运分配报错（文件偏移 0x529B90，原文含 it's 笔误；与 Can't assign more than 20 groups… 同块）"
+  ],
+  "0x5C18A0": [
+   "距离",
+   "Range",
+   "补给详情-补给站表：到补给站的六角格距离（手册 37.12.2）"
   ]
  },
  "skip": {
