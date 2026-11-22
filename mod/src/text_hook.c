@@ -678,6 +678,16 @@ static int name_guard(const WCHAR *s) {
    （LW Kdo East、PVO、1st Air Army…）在别的剧本里仍然为空，就是这个窗口没盖住。
    窗口只在看到 w_weather.dat 之后打开，遇到 LockIn 或查满 200 次即关闭。 */
 static int load_window=0;
+/* 载入期「HQ 名合成」窗口（v1.10.9）。实测（native.log 2026-11-23，Drama 会话
+   47764-47794）：引擎在载入末尾用格式串 "%s %s"（RVA 0x55d1b4）拼 Air HQ 显示名，
+   拼装前逐个查表 Name（"Hungarian"/"5th"/"17th"）与兵种词（"Air Command"/"Air Army"）。
+   这些分片一旦被译成中文，拼出来的名字就与数据层（.scn/CSV）里的英文字串不等，
+   「可用航空作战群」面板在取行文字之前就被筛成 0 项——v1.10.7 的 200 次窗口在
+   Drama 上被地图标签、工厂名等调用提前耗光（实测 47378 起 Leningrad 已译回中文），
+   根本没盖到 47764 这一批。这里改成「看到拼装格式串才开窗、只认名字型串、窗口很窄」，
+   地图标签在拼装之前就已查完（47377-47390），不受影响。 */
+static int load_phase=0, hq_window=0;
+static DWORD load_start=0;
 static int name_like(const WCHAR *s) {
     int n=0;
     for(;*s;++s) {
@@ -850,13 +860,23 @@ static const WCHAR *fmt_translate(const WCHAR *source) {
 static const WCHAR *translate(const WCHAR *source) {
     if(!source || !table) return source;
     if(passthru_on()) return source;
+    /* 载入期 HQ 名合成窗口（见 load_phase 注释）：拼装用的分片必须原样交回。 */
+    if(load_phase) {
+        if(w_has(source,L"LockIn")) { load_phase=0; hq_window=0; }
+        else if(GetTickCount()-load_start<300000u) {
+            if(w_has(source,L"%s %s")) hq_window=120;
+            if(hq_window>0 && name_like(source)) {
+                --hq_window; trace_lookup(source,source,"hq"); return source;
+            }
+        } else { load_phase=0; hq_window=0; }
+    }
     /* 载入期名字窗口（见 load_window 注释）：名字必须原样交回，连中文译文也不行。 */
     if(load_window>0) {
         if(w_has(source,L"LockIn")) load_window=0;
         else if(--load_window>0 && name_like(source)) {
             trace_lookup(source,source,"load"); return source;
         }
-    } else if(w_has(source,L"w_weather.dat")) load_window=200;
+    } else if(w_has(source,L"w_weather.dat")) { load_window=200; load_phase=1; load_start=GetTickCount(); }
     if(name_guard(source)) {
         if(inplace_on()) {
             WCHAR before[80];uint32_t k=0;
@@ -999,15 +1019,60 @@ static const WCHAR *crest_lookup(const WCHAR *stem) {
     return NULL;
 }
 
+/* Dat\Art\Sym 的 21 个国码目录。引擎把 //Sym//<国码>//<名>.tga 里的国码当普通
+   字符串查表（native.log："SU" -> "苏联"、"IT" -> "意大利"），目录名一旦变中文，师徽
+   与空军符号就必然打不开——苏军师徽只在 SU 目录下（17 个坦克军/机械化军），所以
+   德军有徽、苏军没有。这里用词典本身把中文国名反推回国码，不写死任何中文。 */
+static const WCHAR *nation_codes[]={L"GE",L"US",L"BR",L"IT",L"FF",L"CA",L"SU",L"IN",
+    L"PO",L"SA",L"HU",L"NZ",L"SL",L"BZ",L"BE",L"AS",L"RU",L"CZ",L"GR",L"CN",L"NL",
+    L"FI",L"NW"};
+#define NATION_COUNT (int)(sizeof(nation_codes)/sizeof(nation_codes[0]))
+static const WCHAR *nation_code_for(const WCHAR *seg,int n) {
+    WCHAR tmp[16];
+    if(n<=0||n>=16) return NULL;
+    for(int i=0;i<n;++i) tmp[i]=seg[i];
+    tmp[n]=0;
+    for(int k=0;k<NATION_COUNT;++k) if(equal_string(tmp,nation_codes[k])) return nation_codes[k];
+    for(int k=0;k<NATION_COUNT;++k) {
+        const WCHAR *v=exact_value(nation_codes[k]);
+        if(v && !equal_string(v,nation_codes[k]) && equal_string(v,tmp)) return nation_codes[k];
+    }
+    return NULL;
+}
+/* 词干里还带着被译过的国名（实测 //AirSym//苏联//苏联_air_default.tga），把
+   中文国名换回国码。其余部分原样保留。 */
+static int stem_with_code(WCHAR *out,int cap,const WCHAR *stem,const WCHAR *local,const WCHAR *code) {
+    int o=0, n=lstrlenW(local);
+    for(int i=0;stem[i];) {
+        int hit=(code && n>0);
+        if(hit) for(int k=0;k<n;++k) if(stem[i+k]!=local[k]) { hit=0; break; }
+        if(hit) {
+            for(int k=0;code[k];++k) { if(o>=cap-1) return 0; out[o++]=code[k]; }
+            i+=n;
+        } else {
+            if(o>=cap-1) return 0;
+            out[o++]=stem[i++];
+        }
+    }
+    if(o>=cap) return 0;
+    out[o]=0;
+    return 1;
+}
+
 static const WCHAR *restore_crest(const WCHAR *path,WCHAR *buf,int cap) {
-    static const WCHAR prefix[]=L"//Sym//";
-    if(!path || !crest_table) return path;
-    for(int i=0;i<7;++i) if(!path[i] || path[i]!=prefix[i]) return path;
+    static const WCHAR sym[]=L"//Sym//";
+    static const WCHAR air[]=L"//AirSym//";
+    if(!path) return path;
+    int pre;
+    if(w_prefix(path,sym)) pre=7;
+    else if(w_prefix(path,air)) pre=11;
+    else return path;
     int len=lstrlenW(path);
-    if(len<12 || len>=cap) return path;
-    int start=7;
-    while(start<len && path[start]!='/') ++start;
-    if(start==7 || start>=len-5) return path;
+    if(len<pre+7 || len>=cap) return path;
+    int nat_end=pre;
+    while(nat_end<len && path[nat_end]!='/') ++nat_end;
+    if(nat_end==pre || nat_end>=len-5) return path;
+    int start=nat_end;
     while(start<len && path[start]=='/') ++start;
     int end=len-4;
     if(end<=start) return path;
@@ -1015,21 +1080,49 @@ static const WCHAR *restore_crest(const WCHAR *path,WCHAR *buf,int cap) {
     if(n<=0 || n>=512) return path;
     for(int i=0;i<n;++i) stem[i]=path[start+i];
     stem[n]=0;
-    const WCHAR *english=crest_lookup(stem);
-    if(!english) return path;
-    int english_len=lstrlenW(english);
-    if(start+english_len+(len-end)>=cap) return path;
+    const WCHAR *code=nation_code_for(path+pre,nat_end-pre);
+    const WCHAR *english=crest_table?crest_lookup(stem):NULL;
+    WCHAR fixed[512];
+    if(!english) {
+        if(!code) return path;
+        if(!stem_with_code(fixed,512,stem,path+pre,code)) return path;
+        english=fixed;
+    }
     int out=0;
-    for(int i=0;i<start;++i) buf[out++]=path[i];
+    for(int i=0;i<pre;++i) buf[out++]=path[i];
+    if(code) { for(int i=0;code[i];++i) buf[out++]=code[i]; }
+    else { for(int i=pre;i<nat_end;++i) buf[out++]=path[i]; }
+    for(int i=nat_end;i<start;++i) buf[out++]=path[i];
+    if(out+lstrlenW(english)+5>=cap) return path;
     for(int i=0;english[i];++i) buf[out++]=english[i];
     for(int i=len-4;i<len;++i) buf[out++]=path[i];
     buf[out]=0;
-    InterlockedIncrement(&crest_fixes);
+    if(lstrcmpW(buf,path)!=0) InterlockedIncrement(&crest_fixes);
     return buf;
+}
+
+/* 诊断：师徽钩子实际看到的前缀。//AirSym// 是否走同一个调用点，只有运行期才知道，
+   开 trace.on 时把不认识的前缀记一行（每种前缀一次，上限 24 种）。 */
+static int seen_prefixes=0;
+static WCHAR seen[24][16];
+static void note_crest_path(const WCHAR *path) {
+    if(!path || seen_prefixes>=24) return;
+    WCHAR head[16]; int n=0;
+    while(n<15 && path[n] && path[n]!=L'/' ) { head[n]=path[n]; ++n; }
+    if(n<15 && path[n]==L'/') { head[n]=L'/'; head[n+1]=0; ++n; }
+    head[n]=0;
+    if(n<3) return;
+    for(int i=0;i<seen_prefixes;++i) if(equal_string(seen[i],head)) return;
+    { int k=0; while(k<15 && head[k]) { seen[seen_prefixes][k]=head[k]; ++k; } seen[seen_prefixes][k]=0; ++seen_prefixes; }
+    char msg[160]; char *q=msg;
+    const char *tag="CREST path prefix: "; while(*tag) *q++=*tag++;
+    for(int i=0;head[i]&&i<14;++i) *q++=(head[i]<128)?(char)head[i]:'?';
+    *q++='\r';*q++='\n';*q=0; log_line(msg);
 }
 
 static int __cdecl crest_thunk(const WCHAR *path,void *surface,unsigned color,int a,int b,int c) {
     WCHAR buf[512];
+    if(trace_enabled()) note_crest_path(path);
     return original_crest(restore_crest(path,buf,512),surface,color,a,b,c);
 }
 
@@ -1624,6 +1717,15 @@ int main(void) {
     if(load_window!=0) {report(out,"FAIL: LockIn did not close the load window\r\n");return 135;}
     if(translate(lw_key)!=lw_zh) {report(out,"FAIL: name after the load window was not translated\r\n");return 136;}
     load_window=0;
+    /* HQ 名合成窗口（v1.10.9）：载入期引擎用 "%s %s" 拼 HQ 显示名，
+       其后的一批名字分片必须原样交回源指针，LockIn 之后恢复查表。 */
+    load_phase=0; hq_window=0;
+    translate(lw_anchor);
+    translate(L"%s %s");
+    if(hq_window<=0) {report(out,"FAIL: HQ compose anchor did not open the name window\r\n");return 137;}
+    if(translate(lw_key)!=lw_key) {report(out,"FAIL: HQ name part was translated inside the compose window\r\n");return 138;}
+    translate(lw_stop);
+    if(translate(lw_key)!=lw_zh) {report(out,"FAIL: HQ name part still bypassed after LockIn\r\n");return 139;}
     table=NULL;
     /* 原地改写：译文写回调用方缓冲区，指针不变；译文装不下时必须放弃。 */
     static WCHAR ipbuf[64],iplong[64];
