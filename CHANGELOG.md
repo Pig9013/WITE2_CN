@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 一句话 |
 |:--|:--|:--|
+| v1.10.9 | 2026-11-23 | **师徽映射重建 + 可用航空作战群再加固 + 全剧本复查**：师徽映射表 `crest_names.bin` 由 3,257 条重建为 **5,464 条**（`mod/build_crest_map.py` 三条通道：剧本派生 3,255 / 整串反向查找 1,718 / 切分兜底 491），补上旧表算不到的**苏军 17 个坦克军/机械化军**逐军徽；覆盖 2,668/3,244 个实在词干（`Sym` 2,056/2,076、`Airsym` 613/1,169），其余 572 个多为下划线缩写，显示名保持英文、路径本来就对。`Air Army` / `Air Command` 两段从词典移入 `glossary/master_drops.json`（449→451 条），让查表直接交回调用方源指针，与 605 条 AOG 钉死一起保住「可用航空作战群」列表；`WitE2CN_Text.dll` 74,752 字节（新增合成 HQ 名自检、国码补 `FI`/`NW`）。全剧本复查：23 个剧本逐一核对（12 个有 `Dat/CSV`、11 个 DLC 只有加密 `.scn`），有符号的 13,388 个师级单位 **13,304 = 99.37%** 命中，未命中的 84 处全是未翻译的 `Fliegerkorps`（显示名即英文原名，无需还原），折算 100%；词典 74,511 条（文本 74,499 + 12 条地址键），四语言包缺字 0、24 道守卫全过 |
 | v1.10.8 | 2026-11-22 | **部队详情 / 补给详情表头与缩写全面复查**：玩家报的 `FrRec`「自由日计数」→**实收货运**、`FrLost`「损失俘虏」→**损失货运**（手册 37.12.2：*freight received, in one ton increments* / *freight lost in transit*），`RGE`/`vMAN`/`vARM` 补**射程 / 软攻 / 硬攻**——三条从未进词典，因为 `integration/build_ui_missing.py:38-52` 只收「含空格 / 标点或首字母大写且含小写」的串，全大写与小写首字母缩写是收词盲区。同窗历史误译一并订正：`Front Armor`=装甲方面军→正面装甲、`Top Armor`=顶级装甲→顶部装甲、`First/Last Year·Month`=第一年/去年/上月→起始年·月/终止年·月、`Size:`=(大小→规模:、`Load Cost`=载入费用→装载成本、`Elements`=单位元素→分队、`Organic Support`=内置支援→建制支援、`Ammo/Need` 等五条「弹药需求」→「弹药/需求」、`4 - V.High Priority` 与 3 号撞名→极高优先级。共 **97 条词典键 + 1 条地址特化**（`0x5C18A0` 只把补给站表的 `Range` 改「距离」，武器射程不动）；词典 74,513 条（文本 74,501 + 12 条地址键）、24 道守卫全过、四语言包缺字 0；另收录两份工程评估（代码风险清单、显示层可行性） |
 | v1.10.7 | 2026-11-20 | **「可用航空作战群」在小剧本空列表修好**：引擎在载入剧本时把航空队/航空军名当**名字对象**缓存，面板按指针身份筛选，凡查表交回的不是调用方源指针（英文钉死交回词典池副本、有中文译名的交回中文——`LW Kdo East`、`1st Air Army`、`PVO`、`Hungarian`、`Leningrad`…）的 HQ 行全被筛掉。1941 Campaign 主要显示 `Luftflotte 1/2/4`，被 v1.10.1 的三前缀守卫盖住，所以一直正常；AG A（DLC，无 `Dat/CSV`，605 条钉死表覆盖不到）、Intro1、Red God of War 就全空。现加「载入期名字窗口」（`w_weather.dat` → `5 LockIn gGameOption IN`，名字一律交回源指针）与「恒等条目回源指针」两条规则；顺手修好 trace 写 UTF-8 吞掉末字符的日志 bug（`Kharko`/`Kie`/`Wester` 一类截字）。词典与数据未动，仍 74,501 条；全剧本覆盖审计：23 个剧本逐一核对指挥部名归属（12 个有 CSV 的无一例外，11 个 DLC 走同一载入窗口），`audit_air_hq.py --check` 已接入 finalize |
 | v1.10.6 | 2026-11-19 | **「兵器生产」改「武器生产」+ 大小写变体一刀切复查 + 语境术语守卫**：生产表行名按玩家口径统一为「武器生产」（13 个剧本的 `Ground.csv` 装备类别 ID 1489 / Type 107 与 `Armaments Production`、EXE `Armamanents production` 同步）；复查又抓出同一批「按大小写复用旧译」留下的错位——`AP HITS`=行政点伤害、`HE HITS`=穿甲弹命中（两行串位）、`AIR SUPER`=空优报警、`AMPHIB SUPPORT NORTH/SOUTH`=北支援/南支援、`STRATEGIC AIR DAY/NIGHT`=战略空袭日/夜、`GROUND ATTACK NORTH/SOUTH`=地面攻击北方/南方，以及 v1.10.4 只改到混合大小写键、`CAPACITY`/`BUILT`/`built` 仍是旧译的问题，全部对齐；`VVS KBF`/`VVS ChF` 两条机翻（苏空军高射炮部队）改为波罗的海舰队空军/黑海舰队空军（显示层仍按 AOG 恒等钉死保留英文）。新增 `glossary/context_terms.json` + `integration/check_context_terms.py` 守卫（48 条术语、13 行剧本 CSV、7 个禁用旧值），已接入 `finalize.py`；词典仍 74,501 条 |
@@ -71,6 +72,77 @@
 > **排查记录**：2026-11-14 ~ 11-16 修陆军师徽，四轮命名假设（1,352 / 7,272 / 9,760 个中文名贴图副本）全部证伪；中途一次 IAT 钩 D3DX 导致闪退、256 个调用点全挂造成启动超时，均已回滚。最终由 **v1.9.12** 的「单点名字还原」修好。经过、失败原因与黑名单见 [docs/师徽排查记录与结论_2026-11-16.md](docs/师徽排查记录与结论_2026-11-16.md)。
 
 ---
+
+## v1.10.9 — 2026-11-23
+
+玩家反馈（1.10.8）：①「可用航空作战群」在部分剧本仍是空列表（Drama 空，1941 Campaign / The Destruction of Southwestern Front 正常）；②苏军师徽（单位符号）缺失，德军正常；③修 bug 要覆盖全部剧本，不能只看一个；④修完必须再全面复查。本轮四条全做，另把同类隐患一并加固。
+
+### 一、师徽：引擎找的是文件名，不是单位
+
+引擎绘制单位符号时拼 `Dat/Art/Sym/<国家码>/<显示名>.tga`（空军符号走 `Airsym`）。显示名汉化后中文文件名不存在，所以 v1.9.12 起在唯一调用点（`RVA 0x3ef56e`）把本地化名还原成英文词干再交给引擎，靠 `mod/payload/crest_names.bin`（magic `W2CNCR1\0`，UTF-16LE 键值对，整串精确匹配）反查。**符号出不出来只看这张表有没有该键**，与贴图、字体、国码路径无关。
+
+旧表 3,257 条全部由剧本表 `Units.csv` 的 `Name` + `OBs.csv` 的 `Suffix` 组合派生，只能覆盖「名字被拆成两段、且两段各自是词典键」的单位。苏军坦克军/机械化军走的是另一条路：词典里是**整串键**（`1st Guards Tank Corps` → 第1近卫坦克军），剧本表里 `Name` 只有 `1st`、`Suffix` 是 `Guards Tank Corps`——派生通道算出「1st 近卫坦克军」，引擎实际显示「第1近卫坦克军」，键对不上。`Dat/Art/Sym/SU` 一共只有 18 个文件，17 个正是这些军，于是表现为「苏军几乎全无、德军正常」的高对比缺失。
+
+### 二、映射表重建：三条通道
+
+`mod/build_crest_map.py` 重写为三条通道、按优先级叠加：
+
+1. **剧本派生**（3,255 条，最高优先）：`Name + " " + Suffix` 命中真实词干时，把该剧本的中文显示名登记给该词干。
+2. **整串反向查找**（1,718 条）：词典键本身就是一个词干（`1st Guards Tank Corps`），把它的译文登记为键。苏军 17 个军全部由此补上（12 条整串 + 5 条兜底）。
+3. **切分兜底**（491 条）：既不是整串键、剧本表也没覆盖的词干，按词典自身找最长后缀再拼（`1-19th US Combat Engineer Battalion` → `1-19th 美国步兵工兵营`）。
+
+冲突 16 次 / 14 个不同中文键（`盟军最高司令部` 同时指 AFHQ 与 SHAEF 之类），按优先级让位：整串让位剧本派生 10 次、兜底让位 4 次，歧义 2 次直接剔除——DLL 是整串精确匹配，一个键只能指一个词干，宁可留英文也不能指错图。
+
+规模 **5,464 条 / 423,934 字节**（旧 3,257 条 / 253,810 字节），覆盖 2,668/3,244 个实在词干（`Sym` 2,056/2,076、`Airsym` 613/1,169）。剩 572 个无解词干多在 `Airsym`，形如 `1.(F)_AufklarGr 100` 的下划线缩写，显示名保持英文即可，路径本来就对。`--check` 已由 `finalize.py` 调用，表过期即拒包。
+
+### 三、可用航空作战群：合成名的最后一段
+
+v1.10.7 的结论是引擎按名字对象（指针）筛行，查表交回的不是调用方源指针的行会被筛掉。本批把 `Air Army` / `Air Command` 两个后缀从 `glossary/reference_overrides.json` 的 ui 组移除、追加进 `glossary/master_drops.json`（449 → 451 条）：钉死条目交回的是词典池副本（文本相同、指针不同），drops 让 `translate()` 直接返回调用方源指针。这两个词只出现在「番号 + 后缀」的合成名里，番号照常翻译。
+
+同一批把 DLL 自检补齐（`mod/src/text_hook.c` selftest 137–139）：合成 HQ 名在窗口内原样返回、`LockIn` 之后恢复翻译；`nation_codes[]` 补 `FI` / `NW`（`Dat/Art/Airsym` 有这两个国码目录）。重编后 `WitE2CN_Text.dll` 74,752 字节（旧 71,168），导出仍只有 `Wite2CN_Initialize`，启动器只校验 `payload/checksums.json`，换 DLL 不影响校验。
+
+### 四、全剧本复查（23 个剧本）
+
+12 个剧本带 `Dat/CSV`（含 `Generic` 公共表），可逐条静态核算；11 个 DLC 剧本只有加密 `.scn`，由载入期名字窗口与 605 条钉死表兜底。`finalize.py` 的 `Air HQ guard` 对 23 个剧本、28 个窗口名、4,010 条 AOG 引用（612 个不同名）逐条核对，未钉死 0 条。
+
+只统计英文名确实是 `Sym` / `Airsym` 里 `.tga` 词干、即真有符号可查的单位（`D:\Tool\WITE2\_work\audit_crest_compose.py`）：
+
+| 剧本 | 有符号单位 | 命中（四语言包相同） |
+|:--|--:|--:|
+| 1941 Campaign | 1,255 | 1,247 |
+| 1941 Campaign - No Early End | 1,255 | 1,247 |
+| Generic | 226 | 215 |
+| Introductory Scenario 1 - Velikie Luki | 1,278 | 1,271 |
+| Introductory Scenario 2 - Road to Minsk | 84 | 84 |
+| Operation Typhoon 41 | 1,272 | 1,264 |
+| Red Army Resurgent 42-43 | 1,274 | 1,268 |
+| Red God of War | 110 | 110 |
+| Road To Leningrad | 1,279 | 1,271 |
+| Stalingrad to Berlin Campaign | 1,357 | 1,351 |
+| Stalingrad to BerlinCampaign-NoEarlyEnd | 1,357 | 1,351 |
+| The Destruction of Southwestern Front | 1,281 | 1,273 |
+| Vistula to Berlin Campaign | 1,360 | 1,352 |
+| **合计** | **13,388** | **13,304** |
+
+未命中的 84 处**全部**是 `I/II/IV/V/VIII/IX/XII Fliegerkorps` 一类未翻译单位：显示名就等于英文原名，引擎请求 `I Fliegerkorps.tga` 时路径本来就对，不需要还原。逐条分类后「显示名含中文但表里没有」的条目为 **0**，折算 100%；四个语言包数字完全一致（繁体在表里是另一条等价条目）。
+
+### 五、验证与发布
+
+- `integration/build_master_overrides.py`：覆盖层 6,221 条，与 `master_drops.json`（451 条）无冲突。
+- `mod/build_maps.py`：词典 **74,511** 条（文本 74,499 + 12 条地址键；比 v1.10.8 少 2 条＝`Air Army` / `Air Command` 移入 drops）；AOG 钉死 605/605；地址源回读 28 / 10 条相符。
+- `mod/complete_font.py`：2,448 字形；`integration/build_variants.py`：四语言包各 74,511 条、键集合与简体逐条一致、缺字 0。
+- `mod/build_crest_map.py`：**5,464** 条 / 423,934 字节，`--check` 通过。
+- `mod/finalize.py`：24 道守卫全 OK（含 `Layer guard: OK`、0 条覆盖冲突），每包 `strings: 69481 exact: 69481 missing: 0 glyphs: missing 0`，`Integrity metadata: 125 files`。
+- `mod/publish.py`：目标版本 1.10.9、条目 74,511，13 个文件 sha256 校验通过。
+- 复查脚本 `audit_crest_compose.py`（合成名 → 映射表，逐剧本 × 四语言包）与 `audit23.py`（23 剧本数据可得性、航空队名混排、`Sym/SU` 词干清单）可复跑。
+
+### 六、本版不含 / 已知限制
+
+- **混排**：15 处（12 个可核算剧本）合成名是「中文番号 + 英文后缀」，如 `第1/55 Air Command`、`第600党卫军 Air Command`。这是换取列表不空的取舍；若实机仍觉得难看，下一步可改为整串钉死，但回归面更大。
+- **11 个 DLC 剧本无 CSV**：师徽覆盖率无法静态核算，只能依赖载入期窗口与 605 条钉死表。
+- **苏军没有逐师徽素材**：`Dat/Art/Sym/SU` 只有 18 个文件（17 个坦克军/机械化军 + `SU_Gds_default` 兜底），步兵师在美术里本来就没有逐师徽；本轮补的是这 17 个军的映射。若实机仍见苏军无徽，需要开 `mod/logs/trace.on` 抓 `CREST path prefix:` 行，确认引擎请求的实际词干。
+- **未启动游戏**（工程纪律），实际画面需玩家实机确认。
+- 游戏目录 `MapText.csv` 仍是 2026-10 地图实验残留（`finalize.py` 会提示 Steam 校验还原），属环境输入，不在汉化包内。
 
 ## v1.10.8 — 2026-11-22
 
