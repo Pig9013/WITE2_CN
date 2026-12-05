@@ -23,3 +23,7 @@ mod/settings.local.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ── 临时取证/复现包（体积大，含内存镜像）──
+_repro/
+_probe/

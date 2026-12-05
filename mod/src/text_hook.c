@@ -485,15 +485,28 @@ static int trace_enabled(void) {
 }
 /* 诊断开关：mod\logs\passthru.on 存在时 translate() 一律返回原文（界面等于英文版），
    用来 A/B 判断某个窗口的异常到底来自翻译本身，还是字体/布局/引擎。
-   与 trace 一样只探测一次，不分配内存。 */
+   这里每 PASSTHRU_RECHECK_MS 重新探测一次文件，于是**游戏运行中**建/删 passthru.on
+   就能切中英，不必重启进程：一次会话先跑中文（过回合、导出），再建 passthru.on、
+   重新载入同一个存档、再跑一遍，即得同回合的英文原版日志与导出。
+   注意：切换只影响之后的查表；已经缓存进对象的译文不会自己变回英文，
+   所以要拿到纯英文对象，必须在切换之后重新载入存档/剧本。 */
+#define PASSTHRU_RECHECK_MS 500u
 static int passthru_on(void) {
-    if(passthru_state>=0) return (int)passthru_state;
+    static DWORD checked_at=0;
+    static LONG announced=-1;
+    DWORD now=GetTickCount();
+    if(passthru_state>=0&&(DWORD)(now-checked_at)<PASSTHRU_RECHECK_MS) return (int)passthru_state;
+    checked_at=now;
     WCHAR path[MAX_PATH];
     path_for(path,L"\\logs\\passthru.on");
     HANDLE h=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     int on=0;
     if(h!=INVALID_HANDLE_VALUE) { CloseHandle(h); on=1; }
-    if(on) log_line("PASSTHRU enabled: mod\\logs\\passthru.on found; all lookups return the original text\r\n");
+    if(on!=announced) {
+        if(on) log_line("PASSTHRU enabled: mod\\logs\\passthru.on found; all lookups return the original text\r\n");
+        else if(announced!=0) log_line("PASSTHRU disabled: mod\\logs\\passthru.on removed; translations active again\r\n");
+        announced=on;
+    }
     passthru_state=on;
     return on;
 }
@@ -1479,6 +1492,563 @@ static int iat_patch(BYTE *base,const char *dll_name,const char *fn_name,void *r
     }
     return 0;
 }
+/* ---------- IO 诊断（默认关闭；mod\logs\iomon.on 存在时开启） ----------
+   取证用：只记录，不修复、不改任何返回值。
+   记录三类：① 引擎打开文件时走的是 CreateFileW 还是 CreateFileA、路径字节、错误码；
+   ② Unicode→ANSI 转换（日志/存档/CSV 名字与内容都经它）的码页、结果、
+      是否被替换成默认字符、需要多少字节 vs 调用方给了多少；
+   ③ 抛出的 Win32/Delphi 异常码。
+   开关不存在时一律旁路；热路径只有一个已缓存的整数判断。 */
+#define IO_LINE_CAP 600
+#define WC_LINE_CAP 400
+#define EXC_LINE_CAP 200
+static LONG iomon_state=-1;
+static LONG io_lines,wc_lines,exc_lines;
+static __thread int io_in_hook;     /* 重入闸：日志自身也用 CreateFileW/WideCharToMultiByte */
+static HANDLE (WINAPI *cfw_orig)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
+static HANDLE (WINAPI *cfa_orig)(LPCSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
+static int (WINAPI *wctmb_orig)(UINT,DWORD,LPCWCH,int,LPSTR,int,LPCCH,LPBOOL);
+static void (WINAPI *raise_orig)(DWORD,DWORD,DWORD,const ULONG_PTR *);
+static char *put_lit(char *p,char *end,const char *s) { while(*s&&p<end) *p++=*s++; return p; }
+static char *put_hex_byte(char *p,char *end,unsigned v) {
+    static const char hx[]="0123456789ABCDEF";
+    if(p<end) *p++=hx[(v>>4)&15];
+    if(p<end) *p++=hx[v&15];
+    return p;
+}
+static int wide_has_ci(const WCHAR *s,const WCHAR *needle) {
+    if(!s||!needle||!*needle) return 0;
+    for(; *s; ++s) {
+        const WCHAR *a=s,*b=needle;
+        while(*a&&*b) {
+            WCHAR x=*a,y=*b;
+            if(x>='a'&&x<='z') x=(WCHAR)(x-32);
+            if(y>='a'&&y<='z') y=(WCHAR)(y-32);
+            if(x!=y) break;
+            ++a;++b;
+        }
+        if(!*b) return 1;
+    }
+    return 0;
+}
+/* 只有和本项目有关的路径才记：日志/存档/CSV。其它一律放过，免得把加载期几万个
+   纹理打开灌进日志。 */
+static int io_relevant(const WCHAR *path) {
+    if(!path) return 0;
+    return wide_has_ci(path,L"logs")||wide_has_ci(path,L".csv")||wide_has_ci(path,L".sav")
+        ||wide_has_ci(path,L"save turn")||wide_has_ci(path,L"commander")
+        ||wide_has_ci(path,L".txt");
+}
+static void widen_ansi(const char *a,WCHAR *out,int cap) {
+    out[0]=0;
+    if(!a||cap<2) return;
+    if(MultiByteToWideChar(CP_ACP,0,a,-1,out,cap)<=0) out[0]=0;
+}
+static int iomon_on(void) {
+    if(iomon_state>=0) return (int)iomon_state;
+    iomon_state=0;      /* 先落闸：钩子里再调本函数不会重入 */
+    WCHAR path[MAX_PATH];
+    path_for(path,L"\\logs\\iomon.on");
+    HANDLE h=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(h!=INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        iomon_state=1;
+        log_line("IOMON enabled: mod\\logs\\iomon.on found; file io + ansi conversions are logged\r\n");
+    }
+    return (int)iomon_state;
+}
+static void log_io(const char *api,int ok,DWORD err,const WCHAR *wpath,const char *apath) {
+    if(InterlockedIncrement(&io_lines)>(LONG)IO_LINE_CAP) return;
+    char msg[768],*p=msg,*end=msg+sizeof(msg)-8;
+    p=put_lit(p,end,"IO ");p=put_lit(p,end,api);
+    p=put_lit(p,end,ok?" ok=1":" ok=0");
+    p=put_lit(p,end," err=0x");append_hex(&p,end,err);
+    if(apath) {
+        p=put_lit(p,end," ansi[\"");
+        int i=0;
+        for(; apath[i]&&i<60&&p<end; ++i) {
+            unsigned char c=(unsigned char)apath[i];
+            if(c>=0x20&&c<0x7F) { if(c=='"'||c=='\\') *p++='\\'; *p++=(char)c; }
+            else { *p++='\\';*p++='x';p=put_hex_byte(p,end,c); }
+        }
+        p=put_lit(p,end,"\"] hex=");
+        for(i=0; apath[i]&&i<16&&p<end; ++i) { p=put_hex_byte(p,end,(unsigned char)apath[i]); if(p<end)*p++=' '; }
+    }
+    p=put_lit(p,end," path=\"");
+    p=append_utf8(p,end-2,wpath?wpath:L"?",170);
+    p=put_lit(p,end,"\"\r\n");
+    *p=0;
+    log_line(msg);
+}
+/* ---------- 镜像转储（仅诊断）：mod\logs\imgdump.on 存在时，第一次写日志/导出
+   CSV 时把**进程内已解密**的整个模块镜像写到 mod\logs\imagedump.bin。
+   加壳 EXE 在磁盘上熵已接近 8，静态反汇编无从下手；运行期镜像才可反汇编。 ---------- */
+static LONG dump_state=-1;
+static void dump_image(void) {
+    if(dump_state>=0) return;
+    dump_state=0;
+    WCHAR gate[MAX_PATH];
+    path_for(gate,L"\\logs\\imgdump.on");
+    HANDLE probe=CreateFileW(gate,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(probe==INVALID_HANDLE_VALUE) return;
+    CloseHandle(probe);
+    BYTE *base=(BYTE *)GetModuleHandleW(NULL);
+    if(!base) return;
+    IMAGE_DOS_HEADER *dos=(IMAGE_DOS_HEADER *)base;
+    if(dos->e_magic!=IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS *nt=(IMAGE_NT_HEADERS *)(base+dos->e_lfanew);
+    if(nt->Signature!=IMAGE_NT_SIGNATURE) return;
+    DWORD size=nt->OptionalHeader.SizeOfImage;
+    if(size<0x100000u||size>0x8000000u) return;
+    WCHAR path[MAX_PATH];
+    path_for(path,L"\\logs\\imagedump.bin");
+    HANDLE f=CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(f==INVALID_HANDLE_VALUE) { log_line("IMAGEDUMP: cannot create file\r\n"); return; }
+    DWORD wrote=0;
+    BOOL ok=WriteFile(f,base,size,&wrote,NULL);
+    CloseHandle(f);
+    char msg[128],*p=msg,*e=msg+sizeof(msg)-8;
+    p=put_lit(p,e,"IMAGEDUMP wrote=");p=append_uint(p,(unsigned long)wrote);
+    p=put_lit(p,e," of=");p=append_uint(p,(unsigned long)size);
+    p=put_lit(p,e,ok?"\r\n":" FAILED\r\n");
+    *p=0;log_line(msg);
+}
+static int dump_trigger(const WCHAR *name) {
+    if(!name) return 0;
+    if(!wide_has_ci(name,L"\\logs\\")&&!wide_has_ci(name,L".csv")) return 0;
+    dump_image();
+    return 1;
+}
+static HANDLE WINAPI cfw_hook(LPCWSTR name,DWORD access,DWORD share,LPSECURITY_ATTRIBUTES sa,DWORD disp,DWORD flags,HANDLE tmpl) {
+    if(io_in_hook) return cfw_orig(name,access,share,sa,disp,flags,tmpl);
+    io_in_hook=1;
+    HANDLE h=cfw_orig(name,access,share,sa,disp,flags,tmpl);
+    DWORD err=GetLastError();
+    if(iomon_on()&&name&&(h==INVALID_HANDLE_VALUE||io_relevant(name)))
+        log_io("CreateFileW",h!=INVALID_HANDLE_VALUE,err,name,NULL);
+    if(iomon_on()) dump_trigger(name);
+    io_in_hook=0;
+    SetLastError(err);
+    return h;
+}
+static HANDLE WINAPI cfa_hook(LPCSTR name,DWORD access,DWORD share,LPSECURITY_ATTRIBUTES sa,DWORD disp,DWORD flags,HANDLE tmpl) {
+    if(io_in_hook) return cfa_orig(name,access,share,sa,disp,flags,tmpl);
+    io_in_hook=1;
+    HANDLE h=cfa_orig(name,access,share,sa,disp,flags,tmpl);
+    DWORD err=GetLastError();
+    if(iomon_on()&&name) {
+        WCHAR w[520];
+        widen_ansi(name,w,520);
+        if(h==INVALID_HANDLE_VALUE||io_relevant(w)) log_io("CreateFileA",h!=INVALID_HANDLE_VALUE,err,w,name);
+        dump_trigger(w);
+    }
+    io_in_hook=0;
+    SetLastError(err);
+    return h;
+}
+/* 引擎把宽字符写成 ANSI（文件名/导出内容）都经这里。ret 为 0 或 lpUsedDefaultChar
+   为真，说明这次转换没能无损完成——这正是「中文进文件名/进 CSV」的典型断点。 */
+static int WINAPI wctmb_hook(UINT cp,DWORD flags,LPCWCH src,int cch,LPSTR dst,int cb,LPCCH defch,LPBOOL used) {
+    if(io_in_hook||!wctmb_orig) return wctmb_orig?wctmb_orig(cp,flags,src,cch,dst,cb,defch,used):0;
+    io_in_hook=1;
+    /* 无条件记前 300 次调用：用来判定引擎到底有没有走 WideCharToMultiByte。 */
+    { static LONG wc_all_lines;
+      if(iomon_on()&&InterlockedIncrement(&wc_all_lines)<=300) {
+          char m[96],*q=m,*qe=m+sizeof(m)-6;
+          q=put_lit(q,qe,"WCTMBA cp=");q=append_uint(q,(unsigned long)cp);
+          q=put_lit(q,qe," cch=");q=append_uint(q,(unsigned long)(cch<0?0:cch));
+          q=put_lit(q,qe," cb=");q=append_uint(q,(unsigned long)(cb<0?0:cb));
+          q=put_lit(q,qe,"\r\n");
+          *q=0;log_line(m);
+      }
+    }
+    BOOL local=FALSE;
+    LPBOOL pu=used;
+    if(dst&&cb>0&&!used) { local=FALSE; pu=&local; }
+    int r=wctmb_orig(cp,flags,src,cch,dst,cb,defch,pu);
+    DWORD err=GetLastError();
+    int useddef=(pu?((int)*pu&0xFF):0);
+    if(iomon_on()&&src&&InterlockedIncrement(&wc_lines)<=(LONG)WC_LINE_CAP) {
+        int n=(cch<0)?(int)lstrlenW((LPCWSTR)src):cch;
+        int has=0;
+        for(int i=0;i<n&&i<200;++i) if((unsigned)src[i]>0x7F) { has=1;break; }
+        int bad=(r==0)||useddef||(cp!=CP_ACP&&cp!=CP_UTF8);
+        if(has&&(bad||cp==CP_ACP)) {
+            int need=-1;
+            if(r==0&&src) need=wctmb_orig(cp,flags,src,cch,NULL,0,defch,NULL);
+            char msg[720],*p=msg,*end=msg+sizeof(msg)-8;
+            p=put_lit(p,end,"WCTMB cp=");p=append_uint(p,(unsigned long)cp);
+            p=put_lit(p,end," flags=0x");append_hex(&p,end,flags);
+            p=put_lit(p,end," ret=");p=append_uint(p,(unsigned long)(r<0?0:r));
+            p=put_lit(p,end," err=0x");append_hex(&p,end,err);
+            p=put_lit(p,end," useddef=");*p++=(char)('0'+(useddef?1:0));
+            p=put_lit(p,end," cch=");p=append_uint(p,(unsigned long)(cch<0?0:cch));
+            p=put_lit(p,end," cb=");p=append_uint(p,(unsigned long)(cb<0?0:cb));
+            if(need>=0) { p=put_lit(p,end," need=");p=append_uint(p,(unsigned long)need); }
+            p=put_lit(p,end," in=\"");
+            p=append_utf8(p,end-2,src,120);
+            p=put_lit(p,end,"\"\r\n");
+            *p=0;
+            log_line(msg);
+        }
+    }
+    io_in_hook=0;
+    SetLastError(err);
+    return r;
+}
+static void WINAPI raise_hook(DWORD code,DWORD flags,DWORD nargs,const ULONG_PTR *args) {
+    if(!io_in_hook&&iomon_on()&&InterlockedIncrement(&exc_lines)<=(LONG)EXC_LINE_CAP) {
+        io_in_hook=1;
+        char msg[256],*p=msg,*end=msg+sizeof(msg)-8;
+        p=put_lit(p,end,"EXC code=0x");append_hex(&p,end,code);
+        p=put_lit(p,end," flags=0x");append_hex(&p,end,flags);
+        p=put_lit(p,end," nargs=");p=append_uint(p,(unsigned long)nargs);
+        if(args&&nargs>0) { p=put_lit(p,end," a0=0x");append_hex(&p,end,(unsigned long)args[0]); }
+        p=put_lit(p,end,"\r\n");
+        *p=0;
+        log_line(msg);
+        io_in_hook=0;
+    }
+    if(raise_orig) raise_orig(code,flags,nargs,args);
+}
+/* ---------- 接管引擎的 WCHAR→ANSI 转换（CSV 单元格 / 日志与存档文件名） ----------
+   引擎自带的转换函数（RVA 0x117760）对每个 wchar 只取低字节：
+   “轴心国”(U+8F74 U+5FC3 U+56FD) 变成 0x74 0xC3 0xFD，
+   于是 CreateFileA 拿到非法文件名（ERROR_INVALID_NAME，日志建不出来），
+   CSV 单元格里的中文也变成乱七八糟的字节、整张表写不完。
+   这里把这个函数整体替换成按 GBK(936) 转换；纯 ASCII 的输出与原来逐字节相同。 */
+#define RVA_CONV        0x117760u
+#define RVA_CONV_ASSIGN 0x0F4990u
+#define RVA_CONV_PUSH   0x004F730u
+#define CONV_BUF        1024
+static const BYTE conv_sig[]={0x53,0x56,0x57,0x8b,0xda,0x8b,0xf1,0x6a,0x00,0x68};
+typedef void (__attribute__((thiscall)) *StrAssign)(void *,const char *,unsigned);
+typedef void (__attribute__((thiscall)) *StrPush)(void *,char);
+static LONG conv_lines;
+static int conv_installed;
+static StrAssign conv_assign;
+static StrPush conv_push;
+static int conv_off_requested(void) {
+    WCHAR path[MAX_PATH];
+    path_for(path,L"\\logs\\convoff.on");
+    return GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES;
+}
+static void log_conv(ULONG_PTR ret,const WCHAR *w,unsigned len,const char *out,int outlen) {
+    if(InterlockedIncrement(&conv_lines)>(LONG)400) return;
+    char msg[720],*p=msg,*end=msg+sizeof(msg)-8;
+    p=put_lit(p,end,"CONV rva=");
+    if(ret&&image_base) append_hex(&p,end,(unsigned long)(ret-(ULONG_PTR)image_base));
+    else p=put_lit(p,end,"?");
+    p=put_lit(p,end," len=");p=append_uint(p,(unsigned long)len);
+    p=put_lit(p,end," out=");p=append_uint(p,(unsigned long)outlen);
+    p=put_lit(p,end," hex=");
+    for(int i=0;i<outlen&&i<24;++i) p=put_hex_byte(p,end,(unsigned char)out[i]);
+    p=put_lit(p,end," \"");
+    p=append_utf8(p,end,w,60);
+    p=put_lit(p,end,"\"\r\n");
+    *p=0;
+    log_line(msg);
+}
+/* 把 wchar 串按 GBK 写进 out；返回字节数（含非 ASCII 时置 *nonascii=1），
+   放不下返回 -1。纯 ASCII 与引擎原实现逐字节相同。 */
+static int conv_to_gbk(const WCHAR *w,unsigned len,char *out,int cap,int *nonascii) {
+    int n=0;
+    for(unsigned i=0;i<len;++i) {
+        WCHAR c=w[i];
+        if((unsigned)c<0x80) {
+            if(n>=cap) return -1;
+            out[n++]=(char)c;
+            continue;
+        }
+        if(nonascii) *nonascii=1;
+        char buf[8];
+        int k=(int)WideCharToMultiByte(936,0,&c,1,buf,sizeof(buf),NULL,NULL);
+        if(k<=0) { buf[0]='?';k=1; }
+        if(n+k>cap) return -1;
+        for(int j=0;j<k;++j) out[n++]=buf[j];
+    }
+    return n;
+}
+/* __fastcall: ecx=源 std::wstring*, edx=目标 std::string*（与引擎原函数一致） */
+static unsigned char __attribute__((fastcall)) conv_hook(const void *src,void *dst) {
+    const WCHAR *w=(const WCHAR *)src;
+    unsigned cap=*(const unsigned *)((const BYTE *)src+0x14);
+    unsigned len=*(const unsigned *)((const BYTE *)src+0x10);
+    if(cap>7) w=*(const WCHAR *const *)src;
+    StrAssign asg=conv_assign?conv_assign:(StrAssign)(image_base+RVA_CONV_ASSIGN);
+    StrPush pb=conv_push?conv_push:(StrPush)(image_base+RVA_CONV_PUSH);
+    char buf[CONV_BUF];
+    int nonascii=0;
+    int n=conv_to_gbk(w,len,buf,CONV_BUF,&nonascii);
+    if(n>=0) {
+        asg(dst,buf,(unsigned)n);
+    } else {
+        asg(dst,"",0);
+        for(unsigned i=0;i<len;++i) {
+            WCHAR c=w[i];
+            if((unsigned)c<0x80) { pb(dst,(char)c);continue; }
+            nonascii=1;
+            char t[8];
+            int k=(int)WideCharToMultiByte(936,0,&c,1,t,sizeof(t),NULL,NULL);
+            if(k<=0) { t[0]='?';k=1; }
+            for(int j=0;j<k;++j) pb(dst,t[j]);
+        }
+    }
+    if(nonascii) log_conv((ULONG_PTR)__builtin_return_address(0),w,len,buf,(n>=0&&n<32)?n:32);
+    return 1;
+}
+static int install_conv(BYTE *base) {
+    if(conv_off_requested()) { log_line("CONV patch: disabled by logs\\convoff.on\r\n"); return 0; }
+    BYTE *target=base+RVA_CONV;
+    for(unsigned i=0;i<sizeof(conv_sig);++i) {
+        if(target[i]!=conv_sig[i]) { log_line("CONV patch: signature mismatch, skipped\r\n"); return 0; }
+    }
+    DWORD old;
+    if(!VirtualProtect(target,8,PAGE_EXECUTE_READWRITE,&old)) {
+        log_line("CONV patch: VirtualProtect failed\r\n"); return 0;
+    }
+    BYTE patch[5];patch[0]=0xE9;
+    int32_t rel=(int32_t)((BYTE *)(UINT_PTR)conv_hook-(target+5));
+    copy_bytes(patch+1,&rel,4);
+    copy_bytes(target,patch,5);
+    VirtualProtect(target,8,old,&old);
+    FlushInstructionCache(GetCurrentProcess(),target,8);
+    conv_assign=(StrAssign)(base+RVA_CONV_ASSIGN);
+    conv_push=(StrPush)(base+RVA_CONV_PUSH);
+    conv_installed=1;
+    log_line("CONV patch: installed (wide->ansi now GBK/936)\r\n");
+    return 1;
+}
+/* ---------- 接管 CRT 的 wcstombs（日志正文 / 日志与存档文件名） ----------
+   日志正文不走 filebuf：引擎有 4 个“宽串→窄串”辅助函数（RVA 0x44AE30 起），
+   它们先 malloc(宽字符数 + 8) 字节，再调 CRT 的 wcstombs（RVA 0x4C310A）把
+   宽串写成窄串，最后在 buf[字符数] 处补 NUL。经典 "C" locale 下 wcstombs 遇到
+   中文直接失败、一个字节都不写，于是日志里出现上一轮的旧堆内容
+   （"Scenario: '1941 Campaig"、"//Tiles//RIVER//..."），整行丢失或错位。
+   这里把 wcstombs 换成按 GBK(936) 的实现：纯 ASCII 的输出与返回值与原实现
+   逐字节相同。注意容量按“字符数”算的问题——中文写 GBK 是 2 字节，所以同时把
+   4 处 sub esi,ecx; sar esi,1 的 sar esi,1 改成两个 NOP，让容量翻倍。 */
+#define RVA_WCSTOMBS 0x4C310Au
+static const BYTE wcstombs_sig[]={0x8b,0xff,0x55,0x8b,0xec,0x83,0xec,0x28,0x8d,0x4d,0xd8};
+static const BYTE w2n_sig[]={0x2b,0xf1,0xd1,0xfe,0x81,0xfe,0x00,0x04,0x00,0x00};
+static const BYTE w2n_cmp[]={0x00,0x08,0x00,0x00};
+static const DWORD w2n_sites[]={0x44AE51u,0x44B010u,0x44B10Eu,0x44B20Du};
+static LONG wcs_lines;
+static size_t wcstombs_gbk(char *dst,const WCHAR *src,size_t n);
+static size_t __cdecl wcstombs_hook(char *dst,const WCHAR *src,size_t n);
+static size_t wcstombs_gbk(char *dst,const WCHAR *src,size_t n) {
+    char buf[4200];
+    int need=0,i,bound=0;
+    if(!src) return (size_t)-1;
+    for(i=0;i<2048&&src[i];++i) {
+        WCHAR c=src[i];
+        if((unsigned)c<0x80) { if(need<(int)sizeof(buf)-4) buf[need++]=(char)c; continue; }
+        {
+            char t[8];
+            int k=(int)WideCharToMultiByte(936,0,&c,1,t,(int)sizeof(t),NULL,NULL);
+            if(k<=0) { t[0]='?';k=1; }
+            for(int j=0;j<k&&need<(int)sizeof(buf)-4;++j) buf[need++]=t[j];
+        }
+    }
+    buf[need]=0;
+    if(!dst||n==0) return (size_t)need;
+    {
+        int cap=(int)n, take=need;
+        if(take>cap) {
+            int j=0;
+            take=cap-1;                 /* 截断时必须给 NUL 留一格，绝不写到 dst[n] */
+            if(take<0) take=0;
+            while(j<need) {
+                unsigned char c0=(unsigned char)buf[j];
+                if(c0<0x81) ++j;
+                else if(j+1<need) j+=2;
+                else break;
+                if(j<=take) bound=j; else break;
+            }
+            take=bound;
+            for(int k=0;k<take;++k) dst[k]=buf[k];
+            dst[take]=0;
+            return (size_t)take;
+        }
+        for(int k=0;k<take;++k) dst[k]=buf[k];
+        if(take<cap) dst[take]=0;
+        return (size_t)take;
+    }
+}
+/* 引擎的宽度上限是 1024 个字符；超过就按原样截断（与原实现一致：原实现直接返回 0）。 */
+static size_t __cdecl wcstombs_hook(char *dst,const WCHAR *src,size_t n) {
+    size_t r=wcstombs_gbk(dst,src,n);
+    if(dst&&src&&InterlockedIncrement(&wcs_lines)<=(LONG)200) {
+        int nonascii=0;
+        for(int i=0;i<1024&&src[i];++i) if((unsigned)src[i]>=0x80) {nonascii=1;break;}
+        if(nonascii) {
+            char msg[400],*p=msg,*end=msg+sizeof(msg)-16;
+            ULONG_PTR ra=(ULONG_PTR)__builtin_return_address(0);
+            p=put_lit(p,end,"WCSTOMBS rva=");
+            if(image_base&&ra>=(ULONG_PTR)image_base) {
+                char *hp=p;append_hex(&hp,end,(unsigned long)(ra-(ULONG_PTR)image_base));p=hp;
+            } else p=put_lit(p,end,"?");
+            p=put_lit(p,end," n=");p=append_uint(p,(unsigned long)n);
+            p=put_lit(p,end," out=");p=append_uint(p,(unsigned long)r);
+            p=put_lit(p,end," src=");
+            p=append_utf8(p,end,src,40);
+            p=put_lit(p,end,"\r\n");*p=0;
+            log_line(msg);
+        }
+    }
+    return r;
+}
+static int install_wcstombs(BYTE *base) {
+    if(conv_off_requested()) { log_line("WCSTOMBS patch: disabled by logs\\convoff.on\r\n"); return 0; }
+    BYTE *target=base+RVA_WCSTOMBS;
+    for(unsigned i=0;i<sizeof(wcstombs_sig);++i) {
+        if(target[i]!=wcstombs_sig[i]) { log_line("WCSTOMBS patch: signature mismatch, skipped\r\n"); return 0; }
+    }
+    DWORD old;
+    if(!VirtualProtect(target,8,PAGE_EXECUTE_READWRITE,&old)) {
+        log_line("WCSTOMBS patch: VirtualProtect failed\r\n"); return 0;
+    }
+    BYTE patch[5];patch[0]=0xE9;
+    int32_t rel=(int32_t)((BYTE *)(UINT_PTR)wcstombs_hook-(target+5));
+    copy_bytes(patch+1,&rel,4);
+    copy_bytes(target,patch,5);
+    VirtualProtect(target,8,old,&old);
+    FlushInstructionCache(GetCurrentProcess(),target,8);
+    log_line("WCSTOMBS patch: installed (ansi now GBK/936)\r\n");
+    return 1;
+}
+static int install_w2n(BYTE *base) {
+    int done=0;
+    if(conv_off_requested()) { log_line("W2N patch: disabled by logs\\convoff.on\r\n"); return 0; }
+    for(unsigned i=0;i<sizeof(w2n_sites)/sizeof(w2n_sites[0]);++i) {
+        BYTE *t=base+w2n_sites[i];
+        int ok=1;
+        for(unsigned j=0;j<sizeof(w2n_sig);++j) if(t[j]!=w2n_sig[j]) ok=0;
+        if(!ok) { log_line("W2N site skipped: signature mismatch\r\n"); continue; }
+        DWORD old;
+        if(!VirtualProtect(t,16,PAGE_EXECUTE_READWRITE,&old)) { log_line("W2N site skipped: VirtualProtect failed\r\n"); continue; }
+        t[2]=0x90;t[3]=0x90;
+        copy_bytes(t+6,w2n_cmp,4);
+        VirtualProtect(t,16,old,&old);
+        FlushInstructionCache(GetCurrentProcess(),t,16);
+        ++done;
+        log_line("W2N site widened\r\n");
+    }
+    return done;
+}
+/* ---------- 接管 codecvt<wchar_t,char,mbstate_t>::do_out（CSV 单元格 / 日志正文） ----------
+   CR 导出与日志正文走的是 std::basic_filebuf<wchar_t>：它按 locale 里的
+   codecvt 逐字符调用 CRT 的 wcrtomb（RVA 0x49C997）。经典 "C" locale 下
+   wcrtomb 遇到 >0x7F 的 wchar 直接失败，do_out 返回 error，filebuf 当场停止
+   写出——于是 CSV 只留下表头前缀、日志正文里的中文被整段截掉。
+   这里把 codecvt 虚表里的 do_out 与 do_max_length 换成按 GBK(936) 的实现；
+   纯 ASCII 的输出与原来逐字节相同。 */
+#define RVA_CODECVT_VT      0x50D70Cu
+#define RVA_CODECVT_DO_OUT  0x0EC4B0u
+#define RVA_CODECVT_MAXLEN  0x0EC6C0u
+#define CODECVT_SLOT_DO_OUT 7
+#define CODECVT_SLOT_MAXLEN 4
+static LONG cvt_lines,cvt_calls;
+static int cvt_installed;
+/* thiscall：ecx=this，7 个栈参数，返回 result(ok=0/partial=1/error=2)。 */
+static int __attribute__((thiscall)) codecvt_do_out(void *self,void *state,const WCHAR *from,const WCHAR *from_end,
+                                                    const WCHAR **from_next,char *to,char *to_end,char **to_next) {
+    (void)self;(void)state;
+    const WCHAR *f=from;
+    char *t=to;
+    int nonascii=0;
+    if(InterlockedIncrement(&cvt_calls)<=(LONG)30) {
+        char msg[128],*p=msg,*end=msg+sizeof(msg)-8;
+        p=put_lit(p,end,"CODECVT call rva=");
+        unsigned long ra=(unsigned long)(ULONG_PTR)__builtin_return_address(0);
+        if(image_base&&ra>=(unsigned long)(ULONG_PTR)image_base) append_hex(&p,end,ra-(unsigned long)(ULONG_PTR)image_base);
+        else p=put_lit(p,end,"?");
+        p=put_lit(p,end," chars=");p=append_uint(p,(unsigned long)(from_end-from));
+        p=put_lit(p,end," cap=");p=append_uint(p,(unsigned long)(to_end-to));
+        p=put_lit(p,end,"\r\n");*p=0;
+        log_line(msg);
+    }
+    while(f<from_end) {
+        WCHAR c=*f;
+        char buf[8];
+        int k;
+        if((unsigned)c<0x80) { buf[0]=(char)c;k=1; }
+        else {
+            nonascii=1;
+            k=(int)WideCharToMultiByte(936,0,&c,1,buf,sizeof(buf),NULL,NULL);
+            if(k<=0) { buf[0]='?';k=1; }
+        }
+        if(t+k>to_end) break;
+        for(int j=0;j<k;++j) t[j]=buf[j];
+        t+=k;++f;
+    }
+    if(from_next) *from_next=f;
+    if(to_next) *to_next=t;
+    if(nonascii&&InterlockedIncrement(&cvt_lines)<=(LONG)200) {
+        char msg[128],*p=msg,*end=msg+sizeof(msg)-8;
+        p=put_lit(p,end,"CODECVT out=");p=append_uint(p,(unsigned long)(t-to));
+        p=put_lit(p,end," chars=");p=append_uint(p,(unsigned long)(f-from));
+        p=put_lit(p,end," rest=");p=append_uint(p,(unsigned long)(from_end-f));
+        p=put_lit(p,end,"\r\n");*p=0;
+        log_line(msg);
+    }
+    return (f==from_end)?0:1;
+}
+static int __attribute__((thiscall)) codecvt_maxlen(void *self) { (void)self; return 8; }
+static int install_codecvt(BYTE *base) {
+    if(conv_off_requested()) { log_line("CODECVT patch: disabled by logs\\convoff.on\r\n"); return 0; }
+    DWORD *slot=(DWORD *)(base+RVA_CODECVT_VT);
+    if(slot[CODECVT_SLOT_DO_OUT]!=(DWORD)(UINT_PTR)(base+RVA_CODECVT_DO_OUT) ||
+       slot[CODECVT_SLOT_MAXLEN]!=(DWORD)(UINT_PTR)(base+RVA_CODECVT_MAXLEN)) {
+        char msg[256],*p=msg,*end=msg+sizeof(msg)-8;
+        p=put_lit(p,end,"CODECVT patch: vtable mismatch, skipped; slots=");
+        for(int i=0;i<10;++i) {
+            unsigned long v=(unsigned long)slot[i];
+            if(v>=(unsigned long)(UINT_PTR)base) v-=(unsigned long)(UINT_PTR)base;
+            else v=0xFFFFFFFFul;
+            p=append_uint(p,(unsigned long)i);
+            p=put_lit(p,end,"=");append_hex(&p,end,v);p=put_lit(p,end," ");
+        }
+        p=put_lit(p,end,"\r\n");*p=0;
+        log_line(msg); return 0;
+    }
+    DWORD old;
+    if(!VirtualProtect(&slot[CODECVT_SLOT_DO_OUT],4,PAGE_READWRITE,&old)) {
+        log_line("CODECVT patch: VirtualProtect failed\r\n"); return 0;
+    }
+    slot[CODECVT_SLOT_DO_OUT]=(DWORD)(UINT_PTR)codecvt_do_out;
+    VirtualProtect(&slot[CODECVT_SLOT_DO_OUT],4,old,&old);
+    if(VirtualProtect(&slot[CODECVT_SLOT_MAXLEN],4,PAGE_READWRITE,&old)) {
+        slot[CODECVT_SLOT_MAXLEN]=(DWORD)(UINT_PTR)codecvt_maxlen;
+        VirtualProtect(&slot[CODECVT_SLOT_MAXLEN],4,old,&old);
+    }
+    cvt_installed=1;
+    log_line("CODECVT patch: installed (wofilebuf wide->ansi now GBK/936)\r\n");
+    return 1;
+}
+static void install_io(void) {
+    char msg[96],*p=msg,*end=msg+sizeof(msg)-4;
+    p=put_lit(p,end,"SYS acp=");p=append_uint(p,(unsigned long)GetACP());
+    p=put_lit(p,end," oemcp=");p=append_uint(p,(unsigned long)GetOEMCP());
+    p=put_lit(p,end,"\r\n");
+    *p=0;
+    log_line(msg);
+    if(!iomon_on()) return;
+    BYTE *base=(BYTE *)GetModuleHandleW(NULL);
+    if(!base) return;
+    int a=iat_patch(base,"KERNEL32.dll","CreateFileW",(void *)cfw_hook,(void **)&cfw_orig);
+    int b=iat_patch(base,"KERNEL32.dll","CreateFileA",(void *)cfa_hook,(void **)&cfa_orig);
+    int c=iat_patch(base,"KERNEL32.dll","WideCharToMultiByte",(void *)wctmb_hook,(void **)&wctmb_orig);
+    int d=iat_patch(base,"KERNEL32.dll","RaiseException",(void *)raise_hook,(void **)&raise_orig);
+    char m2[96],*q=m2,*e2=m2+sizeof(m2)-4;
+    q=put_lit(q,e2,"io hooks: CreateFileW=");*q++=(char)('0'+(a?1:0));
+    q=put_lit(q,e2," CreateFileA=");*q++=(char)('0'+(b?1:0));
+    q=put_lit(q,e2," WideCharToMultiByte=");*q++=(char)('0'+(c?1:0));
+    q=put_lit(q,e2," RaiseException=");*q++=(char)('0'+(d?1:0));
+    q=put_lit(q,e2,"\r\n");
+    *q=0;
+    log_line(m2);
+}
 static void install_cmp(void) {
     if(!cmp_on()) return;
     BYTE *base=(BYTE *)GetModuleHandleW(NULL);
@@ -1509,6 +2079,11 @@ __declspec(dllexport) DWORD WINAPI Wite2CN_Initialize(void *unused) {
     BYTE *base=(BYTE *)GetModuleHandleW(NULL);
     if(!base || !install_calls(base)) return 0;
     install_cmp();
+    install_io();
+    install_conv(base);
+    install_wcstombs(base);
+    install_w2n(base);
+    install_codecvt(base);
     /* The optional crest hook runs off the launcher's initialization path. */
     CreateThread(NULL,0,crest_worker,NULL,0,NULL);
     return 1;
@@ -1525,6 +2100,24 @@ static const WCHAR *__attribute__((thiscall)) fake_lookup(void *self,const WCHAR
     if(self!=(void *)(UINT_PTR)0x12345678 || flag!=7)ExitProcess(80);
     return s;
 }
+#ifdef W2CN_TEST
+static void __attribute__((thiscall)) stub_assign(void *self,const char *s,unsigned n) {
+    char *b=(char *)self;
+    unsigned cap=*(unsigned *)((char *)self+0x14);
+    char *dst=(cap>0x0fu)?*(char **)self:b;
+    for(unsigned i=0;i<n;++i) dst[i]=s[i];
+    dst[n]=0;
+    *(unsigned *)((char *)self+0x10)=n;
+}
+static void __attribute__((thiscall)) stub_push(void *self,char c) {
+    unsigned cap=*(unsigned *)((char *)self+0x14);
+    char *dst=(cap>0x0fu)?*(char **)self:(char *)self;
+    unsigned n=*(unsigned *)((char *)self+0x10);
+    dst[n]=c;dst[n+1]=0;
+    *(unsigned *)((char *)self+0x10)=n+1;
+}
+typedef unsigned char (__attribute__((fastcall)) *ConvFn)(const void *,void *);
+#endif
 static void report(HANDLE out,const char *m) { DWORD wrote; WriteFile(out,m,(DWORD)lstrlenA(m),&wrote,NULL); }
 int main(void) {
     own_module=GetModuleHandleW(NULL);
@@ -1751,6 +2344,191 @@ int main(void) {
     if(cmp_tr_equal(L"第7航空队",-1,L"Luftflotte 8",-1)) {report(out,"FAIL: different names compared equal\r\n");return 129;}
     if(cmp_tr_equal(L"",0,L"Luftflotte 7",7)) {report(out,"FAIL: empty string compared equal\r\n");return 130;}
     image_base=NULL; image_size=0;
+    /* 宽→ANSI 接管：中文必须转成 GBK 字节（引擎原函数只取低字节，
+       文件名与 CSV 单元格因此全废）。顺带验证补丁只写在签名匹配处。 */
+    {
+        char gb[64];int na=0;
+        if(conv_to_gbk(L"Axis",4,gb,(int)sizeof(gb),&na)!=4||na||gb[0]!='A'||gb[3]!='s') {
+            report(out,"FAIL: ASCII passthrough in conv_to_gbk\r\n");return 140;
+        }
+        static const WCHAR cn[]=L"轴心国";
+        na=0;
+        if(conv_to_gbk(cn,3,gb,(int)sizeof(gb),&na)!=6||!na) {
+            report(out,"FAIL: Chinese was not converted by conv_to_gbk\r\n");return 141;
+        }
+        const unsigned char *u=(const unsigned char *)gb;
+        if(u[0]!=0xD6||u[1]!=0xE1||u[2]!=0xD0||u[3]!=0xC4||u[4]!=0xB9||u[5]!=0xFA) {
+            report(out,"FAIL: GBK bytes of the sample string are wrong\r\n");return 142;
+        }
+        na=0;
+        if(conv_to_gbk(cn,3,gb,4,&na)!=-1) {report(out,"FAIL: conv_to_gbk ignored the buffer limit\r\n");return 143;}
+        const DWORD cimg=0x120000;
+        BYTE *fake=(BYTE *)VirtualAlloc(NULL,cimg,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+        if(!fake)return 144;
+        copy_bytes(fake+RVA_CONV,conv_sig,sizeof(conv_sig));
+        if(!install_conv(fake)) {report(out,"FAIL: conv patch was not installed\r\n");return 145;}
+        if(fake[RVA_CONV]!=0xE9) {report(out,"FAIL: conv patch opcode missing\r\n");return 146;}
+        int32_t crel=0;copy_bytes(&crel,fake+RVA_CONV+1,4);
+        if((BYTE *)(UINT_PTR)(fake+RVA_CONV+5+crel)!=(BYTE *)(UINT_PTR)conv_hook) {
+            report(out,"FAIL: conv patch jumps to the wrong address\r\n");return 147;
+        }
+        copy_bytes(fake+RVA_CONV,conv_sig,sizeof(conv_sig));
+        fake[RVA_CONV+9]^=0x01;                    /* 破坏签名第 10 字节 */
+        if(install_conv(fake)) {report(out,"FAIL: conv patch accepted a mismatched signature\r\n");return 148;}
+        if(fake[RVA_CONV]!=0x53||fake[RVA_CONV+9]!=(BYTE)(conv_sig[9]^0x01)) {
+            report(out,"FAIL: conv patch wrote over a mismatched site\r\n");return 149;
+        }
+        VirtualFree(fake,0,MEM_RELEASE);
+    }
+    /* 端到端：按引擎约定（ecx=源 std::wstring，edx=目标 std::string）直接调用被换上的
+       hook，确认中文变 GBK、ASCII 不变、超长串走回退、空串安全。 */
+    {
+        conv_assign=stub_assign;conv_push=stub_push;
+        ConvFn conv=(ConvFn)(UINT_PTR)conv_hook;
+        struct { WCHAR buf[8];unsigned size,cap; } ws;
+        struct { char buf[16];unsigned size,cap; } ss;
+        for(int i=0;i<8;++i) ws.buf[i]=0;
+        for(int i=0;i<16;++i) ss.buf[i]=0;
+        ss.size=0;ss.cap=0x0f;
+        ws.buf[0]=0x8F74;ws.buf[1]=0x5FC3;ws.buf[2]=0x56FD;ws.size=3;ws.cap=7;
+        conv(&ws,&ss);
+        if(ss.size!=6||ss.buf[6]!=0) {report(out,"FAIL: hook did not emit six GBK bytes\r\n");return 150;}
+        if((unsigned char)ss.buf[0]!=0xD6||(unsigned char)ss.buf[1]!=0xE1||(unsigned char)ss.buf[5]!=0xFA) {
+            report(out,"FAIL: hook emitted wrong GBK bytes\r\n");return 151;
+        }
+        ws.buf[0]='A';ws.buf[1]='x';ws.buf[2]='i';ws.buf[3]='s';ws.buf[4]=0;ws.size=4;
+        conv(&ws,&ss);
+        if(ss.size!=4||ss.buf[0]!='A'||ss.buf[3]!='s'||ss.buf[4]!=0) {
+            report(out,"FAIL: hook changed ASCII text\r\n");return 152;
+        }
+        ws.size=0;
+        conv(&ws,&ss);
+        if(ss.size!=0||ss.buf[0]!=0) {report(out,"FAIL: hook mishandled an empty string\r\n");return 153;}
+        const unsigned blen=1503;
+        WCHAR *big=(WCHAR *)VirtualAlloc(NULL,(blen+8)*sizeof(WCHAR),MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        char *ob=(char *)VirtualAlloc(NULL,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if(!big||!ob)return 154;
+        for(unsigned i=0;i<1500;++i) big[i]=L'a';
+        big[1500]=0x8F74;big[1501]=0x5FC3;big[1502]=0x56FD;
+        struct { WCHAR *ptr;WCHAR fill[6];unsigned size,cap; } wl;   /* 16 字节缓冲 + size@0x10 + cap@0x14 */
+        struct { char *ptr;char fill[12];unsigned size,cap; } sl;
+        wl.ptr=big;wl.size=blen;wl.cap=0x800;
+        sl.ptr=ob;sl.size=0;sl.cap=0x1000;
+        conv(&wl,&sl);
+        if(sl.size!=1506) {report(out,"FAIL: long string was not converted completely\r\n");return 155;}
+        if(ob[1499]!='a'||(unsigned char)ob[1500]!=0xD6||(unsigned char)ob[1505]!=0xFA) {
+            report(out,"FAIL: long string conversion landed on wrong bytes\r\n");return 156;
+        }
+        VirtualFree(big,0,MEM_RELEASE);VirtualFree(ob,0,MEM_RELEASE);
+    }
+    /* wcstombs 接管：日志正文与日志/存档文件名走 CRT wcstombs（C locale 遇中文
+       整串失败，调用者仍按字符数补 NUL → 日志正文出现上一轮的旧堆内容）。 */
+    {
+        char gb[64];
+        size_t g1=wcstombs_gbk(gb,L"Axis",sizeof(gb));
+        if(g1!=4||gb[0]!='A'||gb[3]!='s'||gb[4]!=0) {report(out,"FAIL: wcstombs_gbk changed ASCII\r\n");return 167;}
+        static const WCHAR cn2[]=L"轴心国";
+        size_t g2=wcstombs_gbk(gb,cn2,sizeof(gb));
+        const unsigned char *u2=(const unsigned char *)gb;
+        if(g2!=6||u2[0]!=0xD6||u2[1]!=0xE1||u2[2]!=0xD0||u2[3]!=0xC4||u2[4]!=0xB9||u2[5]!=0xFA||gb[6]!=0) {
+            report(out,"FAIL: wcstombs_gbk did not emit GBK bytes\r\n");return 168;
+        }
+        if(wcstombs_gbk(NULL,cn2,0)!=6) {report(out,"FAIL: wcstombs_gbk returned wrong size\r\n");return 169;}
+        size_t g3=wcstombs_gbk(gb,cn2,4);
+        if(g3!=2||(unsigned char)gb[0]!=0xD6||(unsigned char)gb[1]!=0xE1||gb[2]!=0) {
+            report(out,"FAIL: wcstombs_gbk truncated at a wrong boundary\r\n");return 170;
+        }
+        size_t g6=wcstombs_gbk(gb,cn2,5);
+        if(g6!=4||(unsigned char)gb[2]!=0xD0||(unsigned char)gb[3]!=0xC4||gb[4]!=0) {
+            report(out,"FAIL: wcstombs_gbk kept too few characters\r\n");return 184;
+        }
+        size_t g4=wcstombs_gbk(gb,cn2,3);
+        if(g4!=2||(unsigned char)gb[0]!=0xD6||(unsigned char)gb[1]!=0xE1||gb[2]!=0) {
+            report(out,"FAIL: wcstombs_gbk split a double byte character\r\n");return 181;
+        }
+        /* 完整放下时必须全部转换（n == 需要的字节数），且不越界写。 */
+        char tight[8];
+        for(int ti=0;ti<8;++ti) tight[ti]=0x55;
+        size_t g5=wcstombs_gbk(tight,cn2,6);
+        if(g5!=6||(unsigned char)tight[0]!=0xD6||(unsigned char)tight[5]!=0xFA) {
+            report(out,"FAIL: wcstombs_gbk dropped bytes that fit exactly\r\n");return 182;
+        }
+        if((unsigned char)tight[6]!=0x55) {report(out,"FAIL: wcstombs_gbk wrote past the buffer\r\n");return 183;}
+        const DWORD wimg=0x4E0000;
+        BYTE *wf=(BYTE *)VirtualAlloc(NULL,wimg,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if(!wf)return 171;
+        copy_bytes(wf+RVA_WCSTOMBS,wcstombs_sig,sizeof(wcstombs_sig));
+        if(!install_wcstombs(wf)) {report(out,"FAIL: wcstombs patch was not installed\r\n");return 172;}
+        if(wf[RVA_WCSTOMBS]!=0xE9) {report(out,"FAIL: wcstombs patch opcode missing\r\n");return 173;}
+        int32_t wrel=0;copy_bytes(&wrel,wf+RVA_WCSTOMBS+1,4);
+        if((BYTE *)(UINT_PTR)(wf+RVA_WCSTOMBS+5+wrel)!=(BYTE *)(UINT_PTR)wcstombs_hook) {
+            report(out,"FAIL: wcstombs patch jumps to the wrong address\r\n");return 174;
+        }
+        copy_bytes(wf+RVA_WCSTOMBS,wcstombs_sig,sizeof(wcstombs_sig));
+        wf[RVA_WCSTOMBS+10]^=0x01;
+        if(install_wcstombs(wf)) {report(out,"FAIL: wcstombs patch accepted a mismatched signature\r\n");return 175;}
+        if(wf[RVA_WCSTOMBS]!=wcstombs_sig[0]) {report(out,"FAIL: wcstombs patch wrote over a mismatched site\r\n");return 176;}
+        /* 容量翻倍：4 处签名都在时必须全打；有一处签名不符时必须跳过那一处。 */
+        for(unsigned i=0;i<sizeof(w2n_sites)/sizeof(w2n_sites[0]);++i) copy_bytes(wf+w2n_sites[i],w2n_sig,sizeof(w2n_sig));
+        if(install_w2n(wf)!=4) {report(out,"FAIL: w2n patch missed a helper site\r\n");return 177;}
+        for(unsigned i=0;i<sizeof(w2n_sites)/sizeof(w2n_sites[0]);++i) {
+            BYTE *t=wf+w2n_sites[i];
+            if(t[0]!=0x2b||t[1]!=0xf1||t[2]!=0x90||t[3]!=0x90) {report(out,"FAIL: w2n patch wrote the wrong bytes\r\n");return 178;}
+            if(t[6]!=0x00||t[7]!=0x08||t[8]!=0x00||t[9]!=0x00) {report(out,"FAIL: w2n patch did not raise the 1024 character limit\r\n");return 185;}
+        }
+        for(unsigned i=0;i<sizeof(w2n_sites)/sizeof(w2n_sites[0]);++i) copy_bytes(wf+w2n_sites[i],w2n_sig,sizeof(w2n_sig));
+        wf[w2n_sites[1]+1]^=0x01;
+        if(install_w2n(wf)!=3) {report(out,"FAIL: w2n patch did not skip a mismatched site\r\n");return 179;}
+        if(wf[w2n_sites[1]+1]==0x90) {report(out,"FAIL: w2n patch wrote over a mismatched site\r\n");return 180;}
+        if(wf[w2n_sites[1]+7]!=0x04) {report(out,"FAIL: w2n patch touched the limit of a mismatched site\r\n");return 186;}
+        VirtualFree(wf,0,MEM_RELEASE);
+    }
+    /* codecvt 接管：CSV 单元格与日志正文走 std::basic_filebuf<wchar_t>，其 do_out
+       用的是 CRT wcrtomb（C locale），遇中文即 error、filebuf 当场停止写出。
+       补丁必须换掉虚表的 do_out / do_max_length 两槽，且输出必须是 GBK。 */
+    {
+        const DWORD cimg2=0x520000;
+        BYTE *fake2=(BYTE *)VirtualAlloc(NULL,cimg2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        if(!fake2)return 157;
+        DWORD *vt=(DWORD *)(fake2+RVA_CODECVT_VT);
+        vt[CODECVT_SLOT_DO_OUT]=(DWORD)(UINT_PTR)(fake2+RVA_CODECVT_DO_OUT);
+        vt[CODECVT_SLOT_MAXLEN]=(DWORD)(UINT_PTR)(fake2+RVA_CODECVT_MAXLEN);
+        if(!install_codecvt(fake2)) {report(out,"FAIL: codecvt patch was not installed\r\n");return 158;}
+        if(vt[CODECVT_SLOT_DO_OUT]!=(DWORD)(UINT_PTR)codecvt_do_out) {
+            report(out,"FAIL: codecvt do_out slot was not replaced\r\n");return 159;
+        }
+        if(vt[CODECVT_SLOT_MAXLEN]!=(DWORD)(UINT_PTR)codecvt_maxlen) {
+            report(out,"FAIL: codecvt max_length slot was not replaced\r\n");return 160;
+        }
+        typedef int (__attribute__((thiscall)) *DoOut)(void *,void *,const WCHAR *,const WCHAR *,const WCHAR **,char *,char *,char **);
+        DoOut fn=(DoOut)(UINT_PTR)vt[CODECVT_SLOT_DO_OUT];
+        static const WCHAR csrc[]=L"AB轴心国CD";
+        char cdst[64];const WCHAR *cnext=NULL;char *ctnext=NULL;
+        int rc=fn(fake2,NULL,csrc,csrc+7,&cnext,cdst,cdst+sizeof(cdst),&ctnext);
+        if(rc!=0||cnext!=csrc+7||(ctnext-cdst)!=10) {
+            report(out,"FAIL: codecvt do_out did not convert the sample text\r\n");return 161;
+        }
+        const unsigned char *g=(const unsigned char *)cdst;
+        if(g[0]!='A'||g[1]!='B'||g[2]!=0xD6||g[3]!=0xE1||g[7]!=0xFA||g[8]!='C'||g[9]!='D') {
+            report(out,"FAIL: codecvt do_out emitted wrong GBK bytes\r\n");return 162;
+        }
+        /* 目标缓冲区不足：必须返回 partial(1) 且停在中文字符之前，不许吞字符。 */
+        for(int i=0;i<64;++i) cdst[i]=0;
+        const WCHAR *cnext2=NULL;char *ctnext2=NULL;
+        rc=fn(fake2,NULL,csrc,csrc+7,&cnext2,cdst,cdst+3,&ctnext2);
+        if(rc!=1||cnext2!=csrc+2||(ctnext2-cdst)!=2||cdst[0]!='A'||cdst[1]!='B') {
+            report(out,"FAIL: codecvt do_out mishandled a short buffer\r\n");return 163;
+        }
+        if(codecvt_maxlen(fake2)!=8) {report(out,"FAIL: codecvt max_length is not 8\r\n");return 164;}
+        /* 槽位对不上时必须拒绝打补丁，一个字节都不许写。 */
+        vt[CODECVT_SLOT_DO_OUT]=(DWORD)(UINT_PTR)(fake2+RVA_CODECVT_DO_OUT);
+        vt[CODECVT_SLOT_MAXLEN]=0;
+        if(install_codecvt(fake2)) {report(out,"FAIL: codecvt patch accepted a mismatched vtable\r\n");return 165;}
+        if(vt[CODECVT_SLOT_DO_OUT]!=(DWORD)(UINT_PTR)(fake2+RVA_CODECVT_DO_OUT)) {
+            report(out,"FAIL: codecvt patch wrote over a mismatched vtable\r\n");return 166;
+        }
+        VirtualFree(fake2,0,MEM_RELEASE);
+    }
     if(install_at(image,image_size)) {report(out,"FAIL: double hook accepted\r\n");return 90;}
     if(decoy[0]!=lookup_sig[0]||decoy[9]!=lookup_sig[9]) {report(out,"FAIL: decoy signature was modified\r\n");return 92;}
     VirtualFree(image,0,MEM_RELEASE);

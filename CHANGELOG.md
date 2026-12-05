@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 一句话 |
 |:--|:--|:--|
+| v1.10.10 | 2026-12-05 | **游戏日志与指挥官报告导出修好**：玩家报「存档 logs 不生成四类 txt」「指挥官报告导出 16 张 CSV 只有表头」，根因是引擎**不用 WideCharToMultiByte**、自写宽→窄转换只取每个 wchar 的低字节：日志行经 `_wcstombs_l`（RVA `0x4C310A`）遇中文返回 `(size_t)-1` 一字节不写、容量还按**字符数**算；CR 导出经 `codecvt` 虚表 (vtable RVA `0x50D70C`) 的 `do_out`(slot 7) 同样断流。现接管四条路径改 CP936：`0x117760`（std::string 赋值）、`0x4C310A`（日志行 wcstombs）、`0x44AE51/0x44B010/0x44B10E/0x44B20D` 四个 helper 的容量改字节口径（`sar esi,1`→`nop`、上限 `0x400`→`0x800`）、`codecvt` slot 7/4。实测：日志 `EventLog(Turn 001 7-3-1943 苏联).txt` 56,010 B / 1,217 行、`DebugLog` 27,018 B / 384 行、`AirExecLog(Turn 001 7-3-1943 轴心).txt` 4,934 B，侧别词与正文全为正常 GBK 中文、无 `.tga` 泄漏；存档名 `Save turn 001 7-3-1943 苏联.sav`；CR 导出 16/16 完整（`Unit-Main` 490,910 B / 2,440 行、`Unit-Supply` 450,720 B、`Location-Industry` 207,047 B，中文单元格 48,980 处）。skip 层补 DebugLog 第二行模板 `0x58029C`（共 71 条），标题行与文件名保持原版 ASCII；保险丝 `logs\convoff.on` 可一键退回原行为 |
 | v1.10.9 | 2026-11-23 | **师徽映射重建 + 可用航空作战群再加固 + 全剧本复查**：师徽映射表 `crest_names.bin` 由 3,257 条重建为 **5,464 条**（`mod/build_crest_map.py` 三条通道：剧本派生 3,255 / 整串反向查找 1,718 / 切分兜底 491），补上旧表算不到的**苏军 17 个坦克军/机械化军**逐军徽；覆盖 2,668/3,244 个实在词干（`Sym` 2,056/2,076、`Airsym` 613/1,169），其余 572 个多为下划线缩写，显示名保持英文、路径本来就对。`Air Army` / `Air Command` 两段从词典移入 `glossary/master_drops.json`（449→451 条），让查表直接交回调用方源指针，与 605 条 AOG 钉死一起保住「可用航空作战群」列表；`WitE2CN_Text.dll` 74,752 字节（新增合成 HQ 名自检、国码补 `FI`/`NW`）。全剧本复查：23 个剧本逐一核对（12 个有 `Dat/CSV`、11 个 DLC 只有加密 `.scn`），有符号的 13,388 个师级单位 **13,304 = 99.37%** 命中，未命中的 84 处全是未翻译的 `Fliegerkorps`（显示名即英文原名，无需还原），折算 100%；词典 74,511 条（文本 74,499 + 12 条地址键），四语言包缺字 0、24 道守卫全过 |
 | v1.10.8 | 2026-11-22 | **部队详情 / 补给详情表头与缩写全面复查**：玩家报的 `FrRec`「自由日计数」→**实收货运**、`FrLost`「损失俘虏」→**损失货运**（手册 37.12.2：*freight received, in one ton increments* / *freight lost in transit*），`RGE`/`vMAN`/`vARM` 补**射程 / 软攻 / 硬攻**——三条从未进词典，因为 `integration/build_ui_missing.py:38-52` 只收「含空格 / 标点或首字母大写且含小写」的串，全大写与小写首字母缩写是收词盲区。同窗历史误译一并订正：`Front Armor`=装甲方面军→正面装甲、`Top Armor`=顶级装甲→顶部装甲、`First/Last Year·Month`=第一年/去年/上月→起始年·月/终止年·月、`Size:`=(大小→规模:、`Load Cost`=载入费用→装载成本、`Elements`=单位元素→分队、`Organic Support`=内置支援→建制支援、`Ammo/Need` 等五条「弹药需求」→「弹药/需求」、`4 - V.High Priority` 与 3 号撞名→极高优先级。共 **97 条词典键 + 1 条地址特化**（`0x5C18A0` 只把补给站表的 `Range` 改「距离」，武器射程不动）；词典 74,513 条（文本 74,501 + 12 条地址键）、24 道守卫全过、四语言包缺字 0；另收录两份工程评估（代码风险清单、显示层可行性） |
 | v1.10.7 | 2026-11-20 | **「可用航空作战群」在小剧本空列表修好**：引擎在载入剧本时把航空队/航空军名当**名字对象**缓存，面板按指针身份筛选，凡查表交回的不是调用方源指针（英文钉死交回词典池副本、有中文译名的交回中文——`LW Kdo East`、`1st Air Army`、`PVO`、`Hungarian`、`Leningrad`…）的 HQ 行全被筛掉。1941 Campaign 主要显示 `Luftflotte 1/2/4`，被 v1.10.1 的三前缀守卫盖住，所以一直正常；AG A（DLC，无 `Dat/CSV`，605 条钉死表覆盖不到）、Intro1、Red God of War 就全空。现加「载入期名字窗口」（`w_weather.dat` → `5 LockIn gGameOption IN`，名字一律交回源指针）与「恒等条目回源指针」两条规则；顺手修好 trace 写 UTF-8 吞掉末字符的日志 bug（`Kharko`/`Kie`/`Wester` 一类截字）。词典与数据未动，仍 74,501 条；全剧本覆盖审计：23 个剧本逐一核对指挥部名归属（12 个有 CSV 的无一例外，11 个 DLC 走同一载入窗口），`audit_air_hq.py --check` 已接入 finalize |
@@ -73,6 +74,44 @@
 
 ---
 
+## v1.10.10 — 2026-12-05
+
+玩家反馈两条（2026-11 中）：①存档目录 `Dat\Save\<存档>\logs` 不生成游戏自带的四类日志（`AirExecLog` / `DebugLog` / `EventLog` / `CombatMessages.csv`），原版过回合会生成；②指挥官报告「导出所有表格为CSV文件」后，`Dat\CSV\Commander's Report` 里 16 张 CSV 只有表头。玩家要求先查清原因再决定动作，本轮做到「根因定位 → 补丁 → 实机验证」全程。
+
+### 一、根因：引擎自己写的宽→窄转换只取低字节
+
+引擎**不调用 `WideCharToMultiByte`**（整轮实测 0 次），写文件时走三条自写路径，全都假设「一个 wchar = 一个 char」：
+
+1. **日志正文行**：`0x2B9820` 一带 `swprintf` 出整行 → `RVA 0x44B1F0`（thiscall，ret 4）→ 内部按字符数算容量（`cmp esi,0x400`，最多 1024 字）→ `malloc(字符数+8)` → `RVA 0x4C310A`（MSVC 静态 CRT 的 `_wcstombs_l` 包装）→ `buf[字符数]=0`。中文在 `_wcstombs_l` 里返回 `(size_t)-1`，**一个字节都不写**，旧缓冲原样留在堆上——这就是日志里出现 `Scenario: '1941 Campaig`、`53rd \xF1\x16G`、`//Tiles//RIVER//MINOR//R1_009.tga` 的原因；容量按字符数算，中文按 GBK 两字节写必然越界。
+2. **文件名**：同一条 `_wcstombs_l` 用于拼 `EventLog(Turn 002 … Ax).txt` 与 `Save turn 002 … Ax`，于是文件名退化成陈旧缓冲（实测 `…蟃.txt`、`2_005`、`o`），`AirExecLog` 甚至因非法路径直接 `ERROR_INVALID_NAME (0x7b)` 建不出来。
+3. **指挥官报告导出**：`basic_filebuf` 经 `codecvt<wchar_t,char,mbstate_t>` 虚表（RVA `0x50D70C`）的 `do_out`（**slot 7**，`0xEC4B0`）转码，遇中文返回错误 → 整张表在**第一个中文单元格**处中止。表头是 ASCII 列键，所以永远完整；16 张里唯一完整的 `Equipment-Weapons.csv` 第 2 列是 `Type` 不是国名，正好没有中文。
+
+### 二、四个补丁（`mod/src/text_hook.c`）
+
+| 补丁 | 目标 | 做法 |
+|:--|:--|:--|
+| CONV | `RVA 0x117760`（`std::string` 赋值用） | 改 `E9` 跳到自写 `conv_to_gbk`，逐字 `WideCharToMultiByte(936)` |
+| WCSTOMBS | `RVA 0x4C310A`（`_wcstombs_l` 包装） | 改 `E9` 跳到 `wcstombs_gbk`；`n` 按**字节**语义处理，放不下时按 GBK 双字节边界回退 |
+| W2N | `0x44AE51` / `0x44B010` / `0x44B10E` / `0x44B20D` | `sub esi,ecx; sar esi,1` 的 `sar` 改 `nop`（容量从字符数变字节数）、上限 `0x400`→`0x800`；四个 `0x6b2d10/0x6b2d14` 全局只被 `mov [abs],…` 写、无人读，口径改动不外溢 |
+| CODECVT | 虚表 `0x50D70C` slot 7 / 4 | 换 `do_out` 与 `do_max_length`；槽位不符则拒绝并打印全部 10 槽 RVA |
+
+四个补丁逐条做 10 字节签名回读校验，任何一条对不上只写日志不落盘；统一保险丝 `mod\logs\convoff.on`。关闭翻译的 `passthru.on` 也已改成**运行期可切换**（每 500ms 重探），一次启动即可跑中英两遍。
+
+### 三、实机验证（1943 Campaign，Turn 1）
+
+- 日志（`Dat\Save\logs`）：`EventLog(Turn 001 7-3-1943 苏联).txt` 56,010 B / 1,217 行、`DebugLog(Turn 001 7-3-1943 苏联).txt` 27,018 B / 384 行、`AirExecLog(Turn 001 7-3-1943 轴心).txt` 4,934 B / 120 行；正文全为正常 GBK 中文（`第 1 夜`、`部队：用 0 吨补给修建 1 级工事`、`集团军运输数据`），**无 `.tga` 泄漏、无 `?`、无截断**。
+- 存档名：`Save turn 001 7-3-1943 苏联.sav` 2,218,913 B（此前是 `2_003` / `2_005` 一类坏名）。
+- 指挥官报告：16/16 张完整，`Unit-Main.csv` 490,910 B / 2,440 行、`Unit-Supply.csv` 450,720 B、`Location-Industry.csv` 207,047 B、`Air-Air Groups.csv` 122,841 B；中文单元格 48,980 处，字段数与表头一致。
+- `native.log`：`CONV patch: installed`、`WCSTOMBS patch: installed`、`W2N site widened` ×4、`CODECVT patch: installed`，`FAILED` 0；唯一 `CreateFileA ok=0 err=0x2` 是 `dat\save\crConfig.dat` 不存在（首次运行正常缺省）。
+
+### 四、兼容性与已知限制
+
+- 日志/存档**文件名沿用原版 ASCII 基名**，侧别词按译文取前两字（`轴心` / `苏联`）；标题行 `Scenario:`、`Turn` 由 `@@SKIP` 地址层钉死为原文（本轮补 `0x58029C`，共 **71** 条），便于与英文资料对照。
+- 写盘一律 CP936（GBK）：中文 Windows 下文件名与正文正确；非 936 区域系统的命令行工具直接读会显示乱码，游戏内不受影响。
+- CSV 无 BOM、纯 ANSI，Excel 中文环境直接打开正常；若用「数据→从文本导入」需选 GBK/936。
+- 词典 74,572 条、四语言包缺字 0、24 道守卫全过。
+
+---
 ## v1.10.9 — 2026-11-23
 
 玩家反馈（1.10.8）：①「可用航空作战群」在部分剧本仍是空列表（Drama 空，1941 Campaign / The Destruction of Southwestern Front 正常）；②苏军师徽（单位符号）缺失，德军正常；③修 bug 要覆盖全部剧本，不能只看一个；④修完必须再全面复查。本轮四条全做，另把同类隐患一并加固。

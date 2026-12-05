@@ -413,7 +413,16 @@ internal static class Launcher
         }
         throw new IOException("没有找到游戏。\n\n已尝试：settings.json / settings.local.json 的 game_path、环境变量 WITE2_GAME、Steam 注册表、所有 Steam 库目录、各盘符常见位置。\n\n可以手动指定：\n1) 在 settings.json 里写 {\"game_path\":\"D:\\\\Steam\\\\steamapps\\\\common\\\\Gary Grigsby's War in the East 2\"}；\n2) 或设置环境变量 WITE2_GAME；\n3) 或带参数启动：WitE2CN.exe --game \"游戏文件夹\"。");
     }
+    static bool VerifySkipped() {
+        // 诊断开关：允许临时替换汉化包里的文件（例如带诊断代码的 WitE2CN_Text.dll）做 A/B 取证。
+        // 只在显式要求时生效，正常启动仍然逐个文件校验。
+        try {
+            if(Environment.GetEnvironmentVariable("WITE2_CN_SKIP_VERIFY")=="1") return true;
+            return File.Exists(Path.Combine(Root,@"logs\skipverify.on"));
+        } catch { return false; }
+    }
     static void VerifyPayload() {
+        if(VerifySkipped()) {Log("已跳过汉化包完整性校验（logs\\skipverify.on 或 WITE2_CN_SKIP_VERIFY=1）。");return;}
         var hashes=Json(Path.Combine(Root,@"payload\checksums.json"));
         foreach(var item in hashes) {
             string path=Path.GetFullPath(Path.Combine(Root,item.Key));
@@ -442,18 +451,30 @@ internal static class Launcher
             string path=Path.Combine(Root,@"payload\compat.json");
             if(File.Exists(path)) {
                 var data=Json(path);object builds;
-                if(data.TryGetValue("builds",out builds) && builds is object[]) {
-                    foreach(var item in (object[])builds) {
+                // JavaScriptSerializer 对 JSON 数组交出 System.Collections.ArrayList，不是 object[]；
+                // 旧写法 builds is object[] 恒假，compat.json 里登记的构建会被静默跳过（GitHub issue #1）。
+                if(data.TryGetValue("builds",out builds) && builds!=null) {
+                    var rows=builds as System.Collections.IList;
+                    if(rows==null) Log("compat.json 的 builds 不是数组（"+builds.GetType().Name+"），已忽略。");
+                    else foreach(var item in rows) {
                         var row=item as Dictionary<string,object>;
                         if(row==null)continue;
                         object hash;
-                        if(row.TryGetValue("sha256",out hash) && hash!=null) result.Add(((string)hash).ToLowerInvariant());
+                        if(row.TryGetValue("sha256",out hash) && hash!=null) {
+                            string one=((string)hash).Trim().ToLowerInvariant();
+                            if(one.Length==0)continue;
+                            if(one.Length!=64) Log("compat.json 里有长度异常的 sha256："+one);
+                            if(!result.Contains(one)) result.Add(one);
+                        }
                     }
                 }
             }
         } catch(Exception error) { Log("读取 compat.json 失败："+error.Message); }
         object primary;
-        if(Package.TryGetValue("game_sha256",out primary) && primary!=null) result.Add(((string)primary).ToLowerInvariant());
+        if(Package.TryGetValue("game_sha256",out primary) && primary!=null) {
+            string one=((string)primary).Trim().ToLowerInvariant();
+            if(one.Length>0 && !result.Contains(one)) result.Add(one);
+        }
         return result;
     }
     /* 版本变化时把私有副本增量同步到新版本，存档与日志原样保留。 */
@@ -765,6 +786,14 @@ internal static class Launcher
                 return 0;
             }
             if(args.Contains("--verify")) {VerifyPayload();Log("OFFLINE VERIFY PASS");return 0;}
+            // 离线诊断：只打印登记表里认得的构建哈希，不碰游戏、不准备资源。
+            if(args.Contains("--compat")) {
+                Package=Json(Path.Combine(Root,@"payload\package.json"));
+                var builds=CompatBuilds();
+                Log("COMPAT 登记构建 "+builds.Count+" 条");
+                foreach(string one in builds)Log("COMPAT "+one);
+                return 0;
+            }
             Package=Json(Path.Combine(Root,@"payload\package.json"));VerifyPayload();
             if(args.Contains("--selftest")) {SelfTest();return 0;}
             if(args.Contains("--prepare"))Variant=VariantArg(args)??StoredVariant()??"zh-CN";
